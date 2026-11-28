@@ -8,11 +8,16 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use openlogi_core::config::{MomentumParams, VerticalScrollSensitivity, WheelScrollOverrides};
+use openlogi_core::config::{
+    MomentumParams, ThumbwheelSensitivity, VerticalScrollSensitivity, WheelScrollOverrides,
+};
 use openlogi_core::scroll::ScrollDelta;
 use tracing::warn;
 
-use super::{HidppWheel, HookWheel, ScrollEngine, ScrollFrame, ScrollSource, WheelDelta};
+use super::{
+    HidppWheel, ScrollEngine, ScrollFrame, ScrollSource, SoftwareWheel, ThumbDispatch, WheelDelta,
+    WheelStream,
+};
 use crate::runtime::{HidppSessionId, receive_command};
 
 /// OS-hook callbacks must fail open rather than wait for the worker.
@@ -20,17 +25,34 @@ const INPUT_QUEUE_CAPACITY: usize = 128;
 /// Bounds graceful process shutdown if platform injection stops returning.
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(1);
 // One byte per scope: the high bit enables smoothing and bits 0..7 hold
-// its validated 1..=100 sensitivity. The upper 48 bits identify the app epoch.
+// its validated 1..=100 sensitivity. Both wheel epochs occupy equal fields above
+// them along with the profile-presence flag, so callbacks see settings and
+// ownership in one load.
 const SMOOTH_SCROLL_FLAG: u8 = 0x80;
-const MAIN_WHEEL_EPOCH_STEP: u64 = 1 << u16::BITS;
-const SETTINGS_MASK: u64 = MAIN_WHEEL_EPOCH_STEP - 1;
+const MAIN_EPOCH_SHIFT: u32 = u16::BITS;
+const PROFILE_PRESENT_FLAG: u64 = 1 << (u64::BITS - 1);
+const EPOCH_BITS: u32 = (u64::BITS - MAIN_EPOCH_SHIFT - 1) / 2;
+const HORIZONTAL_EPOCH_SHIFT: u32 = MAIN_EPOCH_SHIFT + EPOCH_BITS;
+const EPOCH_MASK: u64 = (1 << EPOCH_BITS) - 1;
+
+/// Identifies the app policy under which wheel input was observed.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct WheelProfileEpoch(u64);
+
+impl WheelProfileEpoch {
+    fn advance(&mut self) {
+        self.0 = self.0.wrapping_add(1) & EPOCH_MASK;
+    }
+}
 
 /// One coherent set of live software scroll preferences.
 #[derive(Clone, Copy)]
 pub struct ScrollSettings {
-    /// Legacy global smoothing, including the diverted thumb wheel.
+    /// Whether any software wheel profile exists, even while no app is identifiable.
+    pub has_profiles: bool,
+    /// Legacy global smoothing, also used by wheel-hold bindings.
     pub smooth_scroll: bool,
-    /// Effective application preference for ordinary primary-wheel input.
+    /// Effective software smoothing for ordinary wheels and diverted thumb scroll.
     pub main_wheel_smooth_scroll: bool,
     /// Global vertical distance setting used by the diverted HID++ main wheel.
     pub vertical_sensitivity: VerticalScrollSensitivity,
@@ -41,34 +63,79 @@ pub struct ScrollSettings {
 #[derive(Clone, Copy)]
 struct ScrollPreferenceSnapshot {
     settings: ScrollSettings,
-    main_wheel_epoch: u64,
+    main_wheel_epoch: WheelProfileEpoch,
+    horizontal_epoch: WheelProfileEpoch,
 }
 
 impl ScrollPreferenceSnapshot {
-    fn smooths_hook(self, wheel: HookWheel) -> bool {
-        match wheel {
-            HookWheel::Primary => self.settings.main_wheel_smooth_scroll,
-            HookWheel::Horizontal => self.settings.smooth_scroll,
+    fn epoch_for(self, source: &ScrollSource) -> Option<WheelProfileEpoch> {
+        if matches!(source, ScrollSource::Hidpp(_, HidppWheel::Held)) {
+            return Some(self.horizontal_epoch);
+        }
+        source.software_wheel().map(|wheel| match wheel {
+            SoftwareWheel::Primary => self.main_wheel_epoch,
+            SoftwareWheel::Horizontal => self.horizontal_epoch,
+        })
+    }
+
+    fn swipe_stream(self) -> WheelStream {
+        if self.settings.has_profiles {
+            WheelStream::DestinationSwipe
+        } else {
+            WheelStream::Legacy
+        }
+    }
+
+    fn apply_transition(
+        self,
+        previous: Self,
+        generation_changed: bool,
+        engine: &mut ScrollEngine,
+        emit: &mut impl FnMut(ScrollFrame),
+    ) {
+        let horizontal_changed = previous.horizontal_epoch != self.horizontal_epoch;
+        if horizontal_changed {
+            engine.cancel_destination_swipe(previous.swipe_stream(), emit);
+        }
+        if generation_changed || previous.settings.smooth_scroll != self.settings.smooth_scroll {
+            engine.cancel_all(emit);
+        } else if horizontal_changed || previous.main_wheel_epoch != self.main_wheel_epoch {
+            engine.cancel_where(
+                |source| {
+                    let globally_eased_hold = self.settings.smooth_scroll
+                        && matches!(source, ScrollSource::Hidpp(_, HidppWheel::Held));
+                    !globally_eased_hold && previous.epoch_for(source) != self.epoch_for(source)
+                },
+                emit,
+            );
         }
     }
 
     fn smooths_input(self, input: &ScrollInput) -> bool {
-        match &input.source {
-            ScrollSource::OsHook(_, wheel) => self.smooths_hook(*wheel),
-            ScrollSource::Hidpp(..) => self.settings.smooth_scroll,
+        if input.source.software_wheel().is_some() {
+            self.settings.main_wheel_smooth_scroll
+        } else {
+            self.settings.smooth_scroll
         }
     }
+}
+
+#[derive(Default)]
+struct PublishedProfile {
+    app: Option<String>,
+    overrides: WheelScrollOverrides,
+    thumb_override: Option<ThumbwheelSensitivity>,
 }
 
 /// Atomically published settings read from input callbacks and the scroll
 /// worker without taking the orchestrator's config lock.
 ///
-/// The smoothing flags, sensitivity and main-wheel application epoch share
+/// The smoothing flags, sensitivity and both wheel application epochs share
 /// one atomic value, so accepted input belongs to the policy that admitted it.
 pub struct ScrollPreferences {
     // Only publishers touch the app ID. The hook and worker read its epoch
     // in the atomic snapshot and never lock or clone an identifier.
-    published_profile: Mutex<(Option<String>, WheelScrollOverrides)>,
+    published_profile: Mutex<PublishedProfile>,
     encoded: AtomicU64,
 }
 
@@ -79,6 +146,7 @@ impl ScrollPreferences {
         Self {
             published_profile: Mutex::default(),
             encoded: AtomicU64::new(Self::encode(ScrollSettings {
+                has_profiles: false,
                 smooth_scroll,
                 main_wheel_smooth_scroll: smooth_scroll,
                 vertical_sensitivity,
@@ -87,48 +155,60 @@ impl ScrollPreferences {
         }
     }
 
-    /// Publish the primary wheel's destination and settings in one snapshot.
+    /// Publish both axes' destination and software settings in one snapshot.
     pub(crate) fn publish(
         &self,
         app: Option<&str>,
         overrides: WheelScrollOverrides,
+        thumb_override: Option<ThumbwheelSensitivity>,
         settings: ScrollSettings,
     ) {
         let mut profile = self
             .published_profile
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        let (target, previous_overrides) = &mut *profile;
-        let app_changed = target.as_deref() != app;
+        let previous = self.load();
+        let app_changed = profile.app.as_deref() != app
+            || settings.has_profiles != previous.settings.has_profiles;
         if app_changed {
-            *target = app.map(str::to_owned);
+            profile.app = app.map(str::to_owned);
         }
-        let previous = self.encoded.load(Ordering::Relaxed);
-        let previous_settings = Self::decode(previous).settings;
-        // A changed per-app value retires old ticks. A global edit to an
-        // inherited field keeps the legacy dequeue behavior for that field.
-        let profile_changed = ((previous_overrides.smooth_scroll || overrides.smooth_scroll)
-            && settings.main_wheel_smooth_scroll != previous_settings.main_wheel_smooth_scroll)
-            || ((previous_overrides.vertical_sensitivity || overrides.vertical_sensitivity)
-                && settings.main_wheel_vertical_sensitivity
-                    != previous_settings.main_wheel_vertical_sensitivity);
-        *previous_overrides = overrides;
-        let epoch = if app_changed || profile_changed {
-            previous.wrapping_add(MAIN_WHEEL_EPOCH_STEP)
-        } else {
-            previous
-        } & !SETTINGS_MASK;
-        self.encoded
-            .store(epoch | Self::encode(settings), Ordering::Relaxed);
+        let smoothing_changed = (profile.overrides.smooth_scroll || overrides.smooth_scroll)
+            && settings.main_wheel_smooth_scroll != previous.settings.main_wheel_smooth_scroll;
+        let vertical_changed = (profile.overrides.vertical_sensitivity
+            || overrides.vertical_sensitivity)
+            && settings.main_wheel_vertical_sensitivity
+                != previous.settings.main_wheel_vertical_sensitivity;
+        let mut main_epoch = previous.main_wheel_epoch;
+        let mut horizontal_epoch = previous.horizontal_epoch;
+        if app_changed || smoothing_changed || vertical_changed {
+            main_epoch.advance();
+        }
+        if app_changed || smoothing_changed || thumb_override != profile.thumb_override {
+            horizontal_epoch.advance();
+        }
+        profile.overrides = overrides;
+        profile.thumb_override = thumb_override;
+        self.encoded.store(
+            Self::encode(settings)
+                | (main_epoch.0 << MAIN_EPOCH_SHIFT)
+                | (horizontal_epoch.0 << HORIZONTAL_EPOCH_SHIFT),
+            Ordering::Release,
+        );
     }
 
-    /// Whether legacy global smoothing, including the thumb wheel, is enabled.
+    /// Destination of raw thumb rotations observed by a HID++ capture session.
+    pub(crate) fn wheel_profile_epoch(&self) -> WheelProfileEpoch {
+        self.load().horizontal_epoch
+    }
+
+    /// Whether global smoothing, used by wheel-hold button scrolls, is enabled.
     #[must_use]
     pub fn smooth_scroll_enabled(&self) -> bool {
         self.load().settings.smooth_scroll
     }
 
-    /// Whether the current application's primary wheel uses finite smoothing.
+    /// Whether this application eases ordinary wheel ticks and diverted thumb scrolls.
     #[must_use]
     pub fn main_wheel_smooth_scroll_enabled(&self) -> bool {
         self.load().settings.main_wheel_smooth_scroll
@@ -150,11 +230,15 @@ impl ScrollPreferences {
                 settings.main_wheel_smooth_scroll,
                 settings.main_wheel_vertical_sensitivity,
             ),
-        ]))
+        ])) | if settings.has_profiles {
+            PROFILE_PRESENT_FLAG
+        } else {
+            0
+        }
     }
 
     fn load(&self) -> ScrollPreferenceSnapshot {
-        Self::decode(self.encoded.load(Ordering::Relaxed))
+        Self::decode(self.encoded.load(Ordering::Acquire))
     }
 
     fn decode(encoded: u64) -> ScrollPreferenceSnapshot {
@@ -166,12 +250,14 @@ impl ScrollPreferences {
         };
         ScrollPreferenceSnapshot {
             settings: ScrollSettings {
+                has_profiles: encoded & PROFILE_PRESENT_FLAG != 0,
                 smooth_scroll: global & SMOOTH_SCROLL_FLAG != 0,
                 main_wheel_smooth_scroll: main_wheel & SMOOTH_SCROLL_FLAG != 0,
                 vertical_sensitivity: sensitivity(global),
                 main_wheel_vertical_sensitivity: sensitivity(main_wheel),
             },
-            main_wheel_epoch: encoded & !SETTINGS_MASK,
+            main_wheel_epoch: WheelProfileEpoch((encoded >> MAIN_EPOCH_SHIFT) & EPOCH_MASK),
+            horizontal_epoch: WheelProfileEpoch((encoded >> HORIZONTAL_EPOCH_SHIFT) & EPOCH_MASK),
         }
     }
 }
@@ -216,7 +302,7 @@ impl ScrollOutputMode {
 
 struct ScrollInput {
     generation: u64,
-    main_wheel_epoch: Option<u64>,
+    profile_epoch: Option<WheelProfileEpoch>,
     source: ScrollSource,
     impulse: WheelDelta,
     output: ScrollOutputMode,
@@ -227,8 +313,8 @@ impl ScrollInput {
     ///
     /// A global toggle can land between enqueue and dequeue. Its accepted
     /// input is reclassified rather than dropped, so a horizontal HID++ tick
-    /// keeps the scroll phases AppKit's swipe recognizers need. Primary-hook
-    /// input from an expired application epoch is rejected before this step.
+    /// keeps the scroll phases AppKit's swipe recognizers need. Wheel input
+    /// from an expired application epoch is rejected before this step.
     fn output_under(&self, smoothing: bool) -> ScrollOutputMode {
         match (self.output, &self.source) {
             (
@@ -270,6 +356,7 @@ struct ShutdownRequest {
 
 /// Lossless fallback for overflow cancellation and graceful shutdown.
 enum ScrollControl {
+    CancelThumb(ScrollSource),
     CancelOverflowSession {
         session: HidppSessionId,
         generation: u64,
@@ -327,8 +414,9 @@ impl OverflowCancellations {
 
 /// Cloneable, non-owning capability for physical input producers.
 ///
-/// Submission is always non-blocking. `false` asks each producer to use its
-/// source-appropriate direct-output fallback.
+/// The OS hook never locks or waits for queue capacity. Diverted thumb
+/// producers also retain their current dispatch identity until reconfiguration.
+/// A rejected submission asks the producer to use its direct-output fallback.
 #[derive(Clone)]
 pub struct ScrollInputHandle {
     commands: mpsc::SyncSender<ScrollCommand>,
@@ -336,6 +424,7 @@ pub struct ScrollInputHandle {
     generation: Arc<AtomicU64>,
     accepting: Arc<AtomicBool>,
     preferences: Arc<ScrollPreferences>,
+    thumb_dispatches: Arc<Mutex<HashMap<HidppSessionId, ThumbDispatch>>>,
 }
 
 impl ScrollInputHandle {
@@ -362,62 +451,91 @@ impl ScrollInputHandle {
         ) else {
             return false;
         };
-        let wheel = HookWheel::for_impulse(impulse);
-        let output = if preferences.smooths_hook(wheel) {
+        let wheel = SoftwareWheel::for_impulse(impulse);
+        let output = if preferences.settings.main_wheel_smooth_scroll {
             ScrollOutputMode::Smooth { at: Instant::now() }
         } else if scaled != impulse {
             ScrollOutputMode::Direct
         } else {
             return false;
         };
-        self.try_enqueue(
-            ScrollSource::current_hook(wheel),
-            scaled,
-            output,
-            match wheel {
-                HookWheel::Primary => Some(preferences.main_wheel_epoch),
-                HookWheel::Horizontal => None,
-            },
+        let source = ScrollSource::current_hook(wheel);
+        let epoch = preferences.epoch_for(&source);
+        self.try_enqueue(source, scaled, output, epoch)
+    }
+
+    pub(crate) fn wheel_profile_epoch(&self) -> WheelProfileEpoch {
+        self.preferences.wheel_profile_epoch()
+    }
+
+    /// Queue a diverted thumb-wheel distance already scaled by its device's
+    /// dispatch plan. A stale report was consumed and must not be reinjected.
+    pub(crate) fn try_hidpp_scroll(
+        &self,
+        session: &HidppSessionId,
+        delta: ScrollDelta,
+        epoch: WheelProfileEpoch,
+    ) -> bool {
+        let preferences = self.preferences.load();
+        if epoch != preferences.horizontal_epoch {
+            return true;
+        }
+        let mut dispatches = self
+            .thumb_dispatches
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let dispatch = dispatches.entry(session.clone()).or_default().clone();
+        self.try_diverted_scroll(
+            ScrollSource::Hidpp(session.clone(), HidppWheel::Thumb(dispatch)),
+            delta,
+            preferences.settings.main_wheel_smooth_scroll,
+            Some(epoch),
         )
     }
 
-    /// Queue one diverted thumb-wheel impulse from an active HID++ session.
-    ///
-    /// With smoothing on the impulse is eased. With it off, a horizontal-only
-    /// impulse becomes a phased gesture, because AppKit's swipe recognizers
-    /// (e.g. Messages revealing timestamps) ignore horizontal scrolls that
-    /// carry no scroll phase. Anything else is rejected, which tells the
-    /// already-diverted caller to inject the distance directly; unlike an OS
-    /// hook, there is no physical event to pass through.
-    #[must_use]
-    pub(crate) fn try_hidpp_scroll(&self, session: &HidppSessionId, delta: ScrollDelta) -> bool {
+    /// A wheel-hold button's horizontal scroll retains its binding's global
+    /// smoothing policy, independent of a physical thumb-wheel profile.
+    pub(crate) fn try_hidpp_held_scroll(
+        &self,
+        session: &HidppSessionId,
+        delta: ScrollDelta,
+    ) -> bool {
+        let preferences = self.preferences.load();
+        // A button's phased horizontal scroll shares the physical thumb's
+        // destination gesture. Eased wheel-hold motion stays global.
+        self.try_diverted_scroll(
+            ScrollSource::Hidpp(session.clone(), HidppWheel::Held),
+            delta,
+            preferences.settings.smooth_scroll,
+            (!preferences.settings.smooth_scroll).then_some(preferences.horizontal_epoch),
+        )
+    }
+
+    fn try_diverted_scroll(
+        &self,
+        source: ScrollSource,
+        delta: ScrollDelta,
+        smoothing: bool,
+        epoch: Option<WheelProfileEpoch>,
+    ) -> bool {
         if !self.accepting.load(Ordering::Acquire) {
             return false;
         }
         let Ok(impulse) = WheelDelta::try_from(delta) else {
             return false;
         };
-        let Some(output) = ScrollOutputMode::hidpp(
-            self.preferences.smooth_scroll_enabled(),
-            impulse,
-            Instant::now(),
-        ) else {
+        let Some(output) = ScrollOutputMode::hidpp(smoothing, impulse, Instant::now()) else {
             return false;
         };
-        self.try_enqueue(
-            ScrollSource::Hidpp(session.clone(), HidppWheel::Thumb),
-            impulse,
-            output,
-            None,
-        )
+        self.try_enqueue(source, impulse, output, epoch)
     }
 
     /// Queue one diverted main-wheel impulse from an active HID++ session.
     ///
     /// Always eased, whatever the app-wide smoothing setting says: the
     /// device's own smooth-wheel switch is what diverted the wheel. The
-    /// vertical distance uses the global sensitivity across application profiles. `momentum` is the device's resolved
-    /// momentum-scrolling settings, `None` while it is off for the device.
+    /// vertical distance uses the global sensitivity across application profiles.
+    /// `momentum` is the device's resolved setting, `None` while it is off.
     ///
     /// # Errors
     ///
@@ -458,11 +576,11 @@ impl ScrollInputHandle {
         source: ScrollSource,
         impulse: WheelDelta,
         output: ScrollOutputMode,
-        main_wheel_epoch: Option<u64>,
+        profile_epoch: Option<WheelProfileEpoch>,
     ) -> bool {
         let input = ScrollInput {
             generation: self.generation.load(Ordering::Acquire),
-            main_wheel_epoch,
+            profile_epoch,
             source,
             impulse,
             output,
@@ -485,8 +603,33 @@ impl ScrollInputHandle {
         self.cancel_all();
     }
 
+    /// Retire only this session's physical thumb rotation after a dispatch
+    /// change. The unbounded control can overtake a full input queue.
+    pub(crate) fn cancel_hidpp_thumb(&self, session: &HidppSessionId) {
+        let retired = self
+            .thumb_dispatches
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(session);
+        if let Some(dispatch) = retired {
+            dispatch.retire();
+            let source = ScrollSource::Hidpp(session.clone(), HidppWheel::Thumb(dispatch));
+            if self
+                .controls
+                .send(ScrollControl::CancelThumb(source))
+                .is_ok()
+            {
+                self.wake();
+            }
+        }
+    }
+
     /// Cancel output belonging to one HID++ capture-session incarnation.
     pub(crate) fn cancel_hidpp_session(&self, session: &HidppSessionId) {
+        self.thumb_dispatches
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(session);
         let generation = self.generation.load(Ordering::Acquire);
         match self
             .commands
@@ -536,6 +679,24 @@ impl ScrollRuntime {
         Self::spawn_with(preferences, ScrollFrame::post, WheelDelta::post)
     }
 
+    /// Observe the production scroll worker's frames without injecting any OS events.
+    #[cfg(test)]
+    pub(crate) fn spawn_observed(
+        preferences: Arc<ScrollPreferences>,
+        mut emit: impl FnMut(ScrollDelta, openlogi_inject::SmoothScrollPhase) + Send + 'static,
+        mut direct: impl FnMut(ScrollDelta) + Send + 'static,
+    ) -> io::Result<Self> {
+        Self::spawn_with(
+            preferences,
+            move |frame| {
+                let observe = |delta, phase| (delta, phase);
+                let (delta, phase) = frame.dispatch(observe, observe);
+                emit(delta, phase);
+            },
+            move |delta| direct(delta.into()),
+        )
+    }
+
     pub(super) fn spawn_with(
         preferences: Arc<ScrollPreferences>,
         mut emit_smooth: impl FnMut(ScrollFrame) + Send + 'static,
@@ -550,6 +711,7 @@ impl ScrollRuntime {
             generation: Arc::clone(&generation),
             accepting: Arc::new(AtomicBool::new(true)),
             preferences: Arc::clone(&preferences),
+            thumb_dispatches: Arc::default(),
         };
         let worker = thread::Builder::new()
             .name("openlogi-scroll".into())
@@ -630,8 +792,12 @@ fn run_worker(
     // was already queued when control overtook the saturated queue is ignored.
     let mut cancellations = OverflowCancellations::new(shared_generation.load(Ordering::Acquire));
     loop {
+        let command = receive(engine.next_deadline());
+        // Apply cancellations that arrived while waiting before emitting a
+        // due frame, including when an overflowing queue swallowed the wake.
         while let Ok(control) = controls.try_recv() {
             match control {
+                ScrollControl::CancelThumb(source) => engine.cancel_source(&source, emit_smooth),
                 ScrollControl::CancelOverflowSession {
                     session,
                     generation: cancelled_generation,
@@ -656,39 +822,25 @@ fn run_worker(
             }
         }
 
-        let command = receive(engine.next_deadline());
-
         // Settings can change while an idle worker waits for input. Observe the
         // new setting after receiving, so a toggle cancels the previous gesture
         // before the first input under the new setting starts another one.
         let current_preferences = preferences.load();
-        let global_toggled = current_preferences.settings.smooth_scroll
-            != observed_preferences.settings.smooth_scroll;
-        let main_wheel_toggled = current_preferences.settings.main_wheel_smooth_scroll
-            != observed_preferences.settings.main_wheel_smooth_scroll
-            || current_preferences.main_wheel_epoch != observed_preferences.main_wheel_epoch;
+        current_preferences.apply_transition(
+            observed_preferences,
+            cancellations.advance_to(shared_generation.load(Ordering::Acquire)),
+            &mut engine,
+            emit_smooth,
+        );
         observed_preferences = current_preferences;
-        if cancellations.advance_to(shared_generation.load(Ordering::Acquire)) {
-            // Every accepted command from before the transition carries the
-            // old generation and is rejected below, so its source tombstone
-            // can no longer protect anything. A delayed old-generation control
-            // is also ignored above instead of recreating it.
-            engine.cancel_all(emit_smooth);
-        } else if global_toggled {
-            engine.cancel_all(emit_smooth);
-        } else if main_wheel_toggled {
-            engine.cancel_where(
-                |source| matches!(source, ScrollSource::OsHook(_, HookWheel::Primary)),
-                emit_smooth,
-            );
-        }
 
         match command {
             Ok(ScrollCommand::Input(input))
                 if cancellations.accepts(&input)
-                    && input
-                        .main_wheel_epoch
-                        .is_none_or(|epoch| epoch == current_preferences.main_wheel_epoch) =>
+                    && !matches!(&input.source, ScrollSource::Hidpp(_, HidppWheel::Thumb(dispatch)) if dispatch.retired())
+                    && input.profile_epoch.is_none_or(|epoch| {
+                        Some(epoch) == current_preferences.epoch_for(&input.source)
+                    }) =>
             {
                 match input.output_under(current_preferences.smooths_input(&input)) {
                     ScrollOutputMode::Smooth { at } => {
@@ -709,7 +861,13 @@ fn run_worker(
                         );
                     }
                     ScrollOutputMode::Phased { at } => {
-                        engine.phased_impulse(input.source, input.impulse, at, emit_smooth);
+                        engine.phased_impulse_on(
+                            input.source,
+                            input.impulse,
+                            at,
+                            current_preferences.swipe_stream(),
+                            emit_smooth,
+                        );
                     }
                     ScrollOutputMode::Direct => {
                         engine.cancel_source(&input.source, emit_smooth);
@@ -737,6 +895,12 @@ mod tests {
     use super::super::PHASED_IDLE;
     use super::*;
 
+    impl ScrollInputHandle {
+        fn submit_thumb(&self, session: &HidppSessionId, delta: ScrollDelta) -> bool {
+            self.try_hidpp_scroll(session, delta, self.wheel_profile_epoch())
+        }
+    }
+
     fn sensitivity(raw: u8) -> VerticalScrollSensitivity {
         VerticalScrollSensitivity::try_new(raw).expect("test sensitivity is valid")
     }
@@ -757,7 +921,9 @@ mod tests {
         preferences.publish(
             None,
             WheelScrollOverrides::default(),
+            None,
             ScrollSettings {
+                has_profiles: false,
                 smooth_scroll,
                 main_wheel_smooth_scroll: smooth_scroll,
                 vertical_sensitivity: self::sensitivity(sensitivity),
@@ -783,6 +949,7 @@ mod tests {
                 generation: Arc::new(AtomicU64::new(0)),
                 accepting: Arc::new(AtomicBool::new(true)),
                 preferences,
+                thumb_dispatches: Arc::default(),
             },
             receiver,
             control_rx,
@@ -838,7 +1005,7 @@ mod tests {
     fn hidpp_smoothing_does_not_apply_main_wheel_sensitivity() {
         let (input, receiver, _controls) = standalone_input(1, preferences(true, 7));
         let session = HidppSessionId::with_epoch("mouse-a", 7);
-        assert!(input.try_hidpp_scroll(&session, ScrollDelta::wheel_ticks(0.0, 2.0)));
+        assert!(input.submit_thumb(&session, ScrollDelta::wheel_ticks(0.0, 2.0)));
 
         let queued = queued_input(&receiver);
         assert_eq!(queued.impulse, WheelDelta { x: 0.0, y: 2.0 });
@@ -849,13 +1016,13 @@ mod tests {
     fn hidpp_without_smoothing_phases_only_horizontal_ticks() {
         let (input, receiver, _controls) = standalone_input(3, preferences(false, 14));
         let session = HidppSessionId::with_epoch("mouse-a", 7);
-        assert!(input.try_hidpp_scroll(&session, ScrollDelta::wheel_ticks(2.0, 0.0)));
+        assert!(input.submit_thumb(&session, ScrollDelta::wheel_ticks(2.0, 0.0)));
         assert!(
-            !input.try_hidpp_scroll(&session, ScrollDelta::wheel_ticks(0.0, 2.0)),
+            !input.submit_thumb(&session, ScrollDelta::wheel_ticks(0.0, 2.0)),
             "a vertical tick keeps the caller's direct, unphased wheel output"
         );
         assert!(
-            !input.try_hidpp_scroll(&session, ScrollDelta::wheel_ticks(2.0, 1.0)),
+            !input.submit_thumb(&session, ScrollDelta::wheel_ticks(2.0, 1.0)),
             "a mixed tick is not a horizontal wheel"
         );
 
@@ -964,8 +1131,8 @@ mod tests {
         .expect("spawn scroll worker");
         let input = runtime.input();
         let session = HidppSessionId::with_epoch("mouse-a", 1);
-        assert!(input.try_hidpp_scroll(&session, ScrollDelta::wheel_ticks(1.0, 0.0)));
-        assert!(input.try_hidpp_scroll(&session, ScrollDelta::wheel_ticks(1.0, 0.0)));
+        assert!(input.submit_thumb(&session, ScrollDelta::wheel_ticks(1.0, 0.0)));
+        assert!(input.submit_thumb(&session, ScrollDelta::wheel_ticks(1.0, 0.0)));
 
         let wait = PHASED_IDLE * 20;
         let first = received.recv_timeout(wait).expect("first tick");
@@ -1001,7 +1168,7 @@ mod tests {
         assert!(
             runtime
                 .input()
-                .try_hidpp_scroll(&session, ScrollDelta::wheel_ticks(1.0, 0.0))
+                .submit_thumb(&session, ScrollDelta::wheel_ticks(1.0, 0.0))
         );
         assert_eq!(
             received
@@ -1037,7 +1204,7 @@ mod tests {
         .expect("spawn scroll worker");
         let input = runtime.input();
         let session = HidppSessionId::with_epoch("mouse-a", 1);
-        assert!(input.try_hidpp_scroll(&session, ScrollDelta::wheel_ticks(1.0, 0.0)));
+        assert!(input.submit_thumb(&session, ScrollDelta::wheel_ticks(1.0, 0.0)));
         assert_eq!(
             received
                 .recv_timeout(Duration::from_secs(1))
@@ -1096,7 +1263,7 @@ mod tests {
         publish_global(&preferences, !initial_smoothing, 14);
         resume.send(()).expect("worker resumes its receive");
         let session = HidppSessionId::with_epoch("mouse-a", 1);
-        assert!(input.try_hidpp_scroll(&session, ScrollDelta::wheel_ticks(1.0, 0.0)));
+        assert!(input.submit_thumb(&session, ScrollDelta::wheel_ticks(1.0, 0.0)));
 
         let mut output = Vec::new();
         while let Ok(frame) = received.recv_timeout(Duration::from_secs(1)) {
@@ -1147,7 +1314,7 @@ mod tests {
         let (input, commands, controls) = standalone_input(1, Arc::clone(&preferences));
         let generation = Arc::clone(&input.generation);
         let session = HidppSessionId::with_epoch("mouse-a", 1);
-        assert!(input.try_hidpp_scroll(&session, ScrollDelta::wheel_ticks(1.0, 0.0)));
+        assert!(input.submit_thumb(&session, ScrollDelta::wheel_ticks(1.0, 0.0)));
         publish_global(&preferences, !initial_smoothing, 14);
 
         let (frames, received) = mpsc::channel();
@@ -1214,12 +1381,14 @@ mod tests {
     #[test]
     fn stale_input_is_reclassified_as_if_submitted_now() {
         let at = Instant::now();
-        let hidpp =
-            ScrollSource::Hidpp(HidppSessionId::with_epoch("mouse-a", 1), HidppWheel::Thumb);
-        let hook = ScrollSource::current_hook(HookWheel::Primary);
+        let hidpp = ScrollSource::Hidpp(
+            HidppSessionId::with_epoch("mouse-a", 1),
+            HidppWheel::Thumb(ThumbDispatch::default()),
+        );
+        let hook = ScrollSource::current_hook(SoftwareWheel::Primary);
         let input = |source: &ScrollSource, x, y, output| ScrollInput {
             generation: 0,
-            main_wheel_epoch: None,
+            profile_epoch: None,
             source: source.clone(),
             impulse: WheelDelta { x, y },
             output,
@@ -1273,7 +1442,7 @@ mod tests {
         let generation = Arc::clone(&input.generation);
         let session = HidppSessionId::with_epoch("mouse-a", 1);
         assert!(input.try_hook_scroll(ScrollDelta::wheel_ticks(0.0, 1.0)));
-        assert!(input.try_hidpp_scroll(&session, ScrollDelta::wheel_ticks(0.0, 2.0)));
+        assert!(input.submit_thumb(&session, ScrollDelta::wheel_ticks(0.0, 2.0)));
         publish_global(&preferences, false, 14);
         drop(input);
 
@@ -1320,7 +1489,7 @@ mod tests {
     }
 
     #[test]
-    fn native_game_profile_passes_primary_ticks_and_preserves_global_hidpp_distance() {
+    fn native_game_profile_passes_both_axes_and_preserves_diverted_main_wheel_distance() {
         use crate::observable::ObservableState;
         use crate::orchestrator::Orchestrator;
         use openlogi_core::app::ForegroundApp;
@@ -1338,6 +1507,8 @@ mod tests {
         let mut config = Config::default();
         config.app_settings.smooth_scroll = true;
         config.app_settings.vertical_scroll_sensitivity = sensitivity(18);
+        config.app_settings.thumbwheel_sensitivity = ThumbwheelSensitivity::MAX;
+        config.set_app_thumbwheel_sensitivity(game, ThumbwheelSensitivity::DEFAULT);
         config.set_app_smooth_scroll(game, false);
         config.set_app_vertical_scroll_sensitivity(game, VerticalScrollSensitivity::DEFAULT);
         let mut orch = Orchestrator::new(config, Arc::new(ObservableState::new("test".into())));
@@ -1357,10 +1528,16 @@ mod tests {
         ));
 
         let horizontal = ScrollDelta::wheel_ticks(2.0, 0.0);
-        assert!(input.try_hook_scroll(horizontal));
-        let side = queued_input(&commands);
-        assert_eq!(side.impulse, WheelDelta { x: 2.0, y: 0.0 });
-        assert!(matches!(side.output, ScrollOutputMode::Smooth { .. }));
+        for delta in [horizontal, ScrollDelta::wheel_ticks(2.0, 14.0)] {
+            assert_eq!(
+                handle_scroll(delta, false, Some(&mouse), &input),
+                EventDisposition::PassThrough
+            );
+        }
+        assert!(matches!(
+            commands.try_recv(),
+            Err(mpsc::TryRecvError::Empty)
+        ));
 
         let session = HidppSessionId::with_epoch("mouse-a", 1);
         input
@@ -1378,6 +1555,20 @@ mod tests {
         let safari = queued_input(&commands);
         assert_eq!(safari.impulse, WheelDelta { x: 0.0, y: 18.0 });
         assert!(matches!(safari.output, ScrollOutputMode::Smooth { .. }));
+        assert_eq!(
+            handle_scroll(horizontal, false, Some(&mouse), &input),
+            EventDisposition::Suppress,
+        );
+        let horizontal_frame = queued_input(&commands);
+        assert_eq!(
+            horizontal_frame.impulse,
+            WheelDelta { x: 2.0, y: 0.0 },
+            "an ordinary OS horizontal event has no thumb-device scale"
+        );
+        assert!(matches!(
+            horizontal_frame.output,
+            ScrollOutputMode::Smooth { .. }
+        ));
         let trackpad = EventDevice {
             product_name: Some("Magic Trackpad".into()),
             ..EventDevice::default()
@@ -1469,83 +1660,70 @@ mod tests {
     }
 
     #[test]
-    fn application_smoothing_only_changes_the_primary_hook_wheel() {
+    fn application_smoothing_controls_os_wheels_and_thumb_but_preserves_wheel_hold_policy() {
         let preferences = preferences(false, 14);
-        let (input, receiver, _controls) = standalone_input(4, Arc::clone(&preferences));
-        preferences.publish(
-            Some("editor"),
-            APP_SMOOTHING,
-            ScrollSettings {
-                smooth_scroll: false,
-                main_wheel_smooth_scroll: true,
-                vertical_sensitivity: sensitivity(14),
-                main_wheel_vertical_sensitivity: sensitivity(14),
-            },
-        );
-
-        assert!(input.try_hook_scroll(ScrollDelta::wheel_ticks(0.0, 1.0)));
-        assert!(matches!(
-            queued_input(&receiver).output,
-            ScrollOutputMode::Smooth { .. }
-        ));
-        assert!(input.try_hook_scroll(ScrollDelta::wheel_ticks(1.0, 1.0)));
-        let mixed = queued_input(&receiver);
-        assert_eq!(mixed.impulse, WheelDelta { x: 1.0, y: 1.0 });
-        assert!(matches!(mixed.output, ScrollOutputMode::Smooth { .. }));
-        assert!(matches!(
-            mixed.source,
-            ScrollSource::OsHook(_, HookWheel::Primary)
-        ));
-        assert!(
-            mixed.main_wheel_epoch.is_some(),
-            "a mixed event follows primary-wheel ownership intact"
-        );
-        assert!(!input.try_hook_scroll(ScrollDelta::wheel_ticks(1.0, 0.0)));
-        assert!(!input.try_hook_scroll(ScrollDelta::pixels(0.0, 1.0)));
+        let (input, receiver, _controls) = standalone_input(1, Arc::clone(&preferences));
         let session = HidppSessionId::with_epoch("mouse-a", 1);
-        assert!(input.try_hidpp_scroll(&session, ScrollDelta::wheel_ticks(1.0, 0.0)));
-        assert!(matches!(
-            queued_input(&receiver).output,
-            ScrollOutputMode::Phased { .. }
-        ));
-
-        // An explicit application off overrides a legacy global on for the
-        // primary wheel, while the old horizontal and thumb-wheel behavior stays.
-        preferences.publish(
-            Some("editor"),
-            APP_SMOOTHING,
-            ScrollSettings {
-                smooth_scroll: true,
-                main_wheel_smooth_scroll: false,
-                vertical_sensitivity: sensitivity(14),
-                main_wheel_vertical_sensitivity: sensitivity(14),
-            },
-        );
-        assert!(!input.try_hook_scroll(ScrollDelta::wheel_ticks(0.0, 1.0)));
-        assert!(
-            !input.try_hook_scroll(ScrollDelta::wheel_ticks(1.0, 1.0)),
-            "a mixed event stays entirely native when its primary-wheel policy is off"
-        );
-        assert!(input.try_hook_scroll(ScrollDelta::wheel_ticks(1.0, 0.0)));
-        assert!(matches!(
-            queued_input(&receiver).output,
-            ScrollOutputMode::Smooth { .. }
-        ));
-        assert!(input.try_hidpp_scroll(&session, ScrollDelta::wheel_ticks(1.0, 0.0)));
-        assert!(matches!(
-            queued_input(&receiver).output,
-            ScrollOutputMode::Smooth { .. }
-        ));
+        let side = ScrollDelta::wheel_ticks(1.0, 0.0);
+        for smooth in [true, false] {
+            preferences.publish(
+                Some("editor"),
+                APP_SMOOTHING,
+                None,
+                ScrollSettings {
+                    has_profiles: true,
+                    smooth_scroll: !smooth,
+                    main_wheel_smooth_scroll: smooth,
+                    vertical_sensitivity: sensitivity(14),
+                    main_wheel_vertical_sensitivity: sensitivity(14),
+                },
+            );
+            for tick in [
+                side,
+                ScrollDelta::wheel_ticks(0.0, 1.0),
+                ScrollDelta::wheel_ticks(1.0, 1.0),
+            ] {
+                assert_eq!(input.try_hook_scroll(tick), smooth);
+                if smooth {
+                    let queued = queued_input(&receiver);
+                    assert_eq!(ScrollDelta::from(queued.impulse), tick);
+                    assert!(matches!(queued.output, ScrollOutputMode::Smooth { .. }));
+                }
+            }
+            assert!(!input.try_hook_scroll(ScrollDelta::pixels(1.0, 1.0)));
+            assert!(input.submit_thumb(&session, side));
+            let thumb = queued_input(&receiver);
+            assert_eq!(
+                matches!(thumb.output, ScrollOutputMode::Smooth { .. }),
+                smooth
+            );
+            assert_eq!(
+                matches!(thumb.output, ScrollOutputMode::Phased { .. }),
+                !smooth
+            );
+            assert!(input.try_hidpp_held_scroll(&session, side));
+            let held = queued_input(&receiver);
+            assert_eq!(
+                matches!(held.output, ScrollOutputMode::Smooth { .. }),
+                !smooth
+            );
+            assert_eq!(
+                matches!(held.output, ScrollOutputMode::Phased { .. }),
+                smooth
+            );
+        }
     }
 
     #[test]
-    fn application_switch_cancels_hook_motion_without_cancelling_hidpp_motion() {
+    fn application_switch_closes_hook_motion_and_the_wheel_hold_swipe() {
         for with_hidpp in [false, true] {
             let preferences = preferences(false, 14);
             preferences.publish(
                 Some("editor"),
                 APP_SMOOTHING,
+                None,
                 ScrollSettings {
+                    has_profiles: true,
                     smooth_scroll: false,
                     main_wheel_smooth_scroll: true,
                     vertical_sensitivity: sensitivity(14),
@@ -1567,7 +1745,7 @@ mod tests {
             let mut hook = [first_hook, second_hook].into_iter();
             let session = HidppSessionId::with_epoch("mouse-a", 1);
             if with_hidpp {
-                assert!(input.try_hidpp_scroll(&session, ScrollDelta::wheel_ticks(1.0, 0.0)));
+                assert!(input.try_hidpp_held_scroll(&session, ScrollDelta::wheel_ticks(1.0, 0.0)));
             }
             let mut step = 0;
             let switch_step = if with_hidpp { 4 } else { 3 };
@@ -1589,9 +1767,8 @@ mod tests {
                         Ok(ScrollCommand::Wake)
                     } else if step == switch_step + 1 {
                         assert_eq!(
-                            deadline.is_some(),
-                            with_hidpp,
-                            "only the unrelated HID++ gesture survives the application change"
+                            deadline, None,
+                            "the old destination has no remaining swipe or hook animation"
                         );
                         Ok(ScrollCommand::CancelSession(session.clone()))
                     } else {
@@ -1613,23 +1790,24 @@ mod tests {
     }
 
     #[test]
-    fn application_switch_discards_queued_hook_ticks_without_discarding_hidpp_ticks() {
+    fn application_switch_discards_queued_hook_ticks_and_wheel_hold_swipes() {
         for return_to_enabled_app in [false, true] {
             let preferences = preferences(false, 14);
             let enabled = ScrollSettings {
+                has_profiles: true,
                 smooth_scroll: false,
                 main_wheel_smooth_scroll: true,
                 vertical_sensitivity: sensitivity(14),
                 main_wheel_vertical_sensitivity: sensitivity(14),
             };
-            preferences.publish(Some("editor"), APP_SMOOTHING, enabled);
+            preferences.publish(Some("editor"), APP_SMOOTHING, None, enabled);
             let (input, commands, controls) = standalone_input(2, Arc::clone(&preferences));
             assert!(input.try_hook_scroll(ScrollDelta::wheel_ticks(0.0, 1.0)));
             let session = HidppSessionId::with_epoch("mouse-a", 1);
-            assert!(input.try_hidpp_scroll(&session, ScrollDelta::wheel_ticks(1.0, 0.0)));
+            assert!(input.try_hidpp_held_scroll(&session, ScrollDelta::wheel_ticks(1.0, 0.0)));
             publish_global(&preferences, false, 14);
             if return_to_enabled_app {
-                preferences.publish(Some("editor"), APP_SMOOTHING, enabled);
+                preferences.publish(Some("editor"), APP_SMOOTHING, None, enabled);
             }
             let generation = Arc::clone(&input.generation);
             drop(input);
@@ -1651,8 +1829,8 @@ mod tests {
                 frames
                     .iter()
                     .fold(WheelDelta::ZERO, |sum, frame| sum.plus(frame.delta)),
-                WheelDelta { x: 1.0, y: 0.0 },
-                "only the unrelated HID++ tick keeps its distance"
+                WheelDelta::ZERO,
+                "neither wheel can post an old distance into the next destination"
             );
         }
     }
@@ -1760,7 +1938,7 @@ mod tests {
     }
 
     #[test]
-    fn switching_between_enabled_apps_retires_active_and_queued_primary_motion() {
+    fn switching_between_enabled_apps_retires_active_and_queued_os_and_thumb_motion() {
         use crate::observable::ObservableState;
         use crate::orchestrator::Orchestrator;
         use openlogi_core::app::ForegroundApp;
@@ -1771,76 +1949,109 @@ mod tests {
         };
         for (inherited, switch_back) in [(false, false), (false, true), (true, false), (true, true)]
         {
-            let mut config = Config::default();
-            if inherited {
-                config.app_settings.smooth_scroll = true;
-                config.set_app_smooth_scroll("game", false);
-            } else {
-                config.set_app_smooth_scroll("editor", true);
-                config.set_app_smooth_scroll("browser", true);
-            }
-            let mut orch = Orchestrator::new(config, Arc::new(ObservableState::new("test".into())));
-            focus(&mut orch, "editor");
-            let preferences = orch.shared().scroll_preferences;
-            let (input, commands, controls) = standalone_input(3, Arc::clone(&preferences));
-            let tick = ScrollDelta::wheel_ticks(0.0, 1.0);
-            for _ in 0..3 {
-                assert!(input.try_hook_scroll(tick));
-            }
-
-            let at = Instant::now();
-            let mut step = 0;
-            run_worker(
-                |deadline| {
-                    step += 1;
-                    match step {
-                        1 | 2 => {
-                            let mut tick = queued_input(&commands);
-                            tick.output = ScrollOutputMode::Smooth {
-                                at: if step == 1 {
-                                    at
-                                } else {
-                                    at + super::super::FRAME_PERIOD
-                                },
-                            };
-                            Ok(ScrollCommand::Input(tick))
-                        }
-                        3 => {
-                            assert!(deadline.is_some(), "the first app has active motion");
-                            focus(&mut orch, "browser");
-                            if switch_back {
-                                focus(&mut orch, "editor");
-                            }
-                            assert!(preferences.main_wheel_smooth_scroll_enabled());
-                            Ok(ScrollCommand::Wake)
-                        }
-                        4 => {
-                            assert_eq!(deadline, None, "old animation must end at the switch");
-                            Ok(ScrollCommand::Input(queued_input(&commands)))
-                        }
-                        5 => {
-                            assert_eq!(deadline, None, "old queued tick must be discarded");
-                            assert!(input.try_hook_scroll(tick));
-                            Ok(ScrollCommand::Input(queued_input(&commands)))
-                        }
-                        _ => {
-                            assert!(deadline.is_some(), "new app's wheel tick starts fresh");
-                            Err(mpsc::RecvTimeoutError::Disconnected)
-                        }
+            for (tick, thumb) in [
+                (ScrollDelta::wheel_ticks(0.0, 1.0), false),
+                (ScrollDelta::wheel_ticks(1.0, 0.0), false),
+                (ScrollDelta::wheel_ticks(1.0, 0.0), true),
+            ] {
+                let mut config = Config::default();
+                if inherited {
+                    config.app_settings.smooth_scroll = true;
+                    config.set_app_smooth_scroll("game", false);
+                } else {
+                    config.set_app_smooth_scroll("editor", true);
+                    config.set_app_smooth_scroll("browser", true);
+                }
+                let mut orch =
+                    Orchestrator::new(config, Arc::new(ObservableState::new("test".into())));
+                focus(&mut orch, "editor");
+                let preferences = orch.shared().scroll_preferences;
+                let (input, commands, controls) = standalone_input(3, Arc::clone(&preferences));
+                let session = HidppSessionId::with_epoch("mouse", 1);
+                let submit = || {
+                    if thumb {
+                        input.submit_thumb(&session, tick)
+                    } else {
+                        input.try_hook_scroll(tick)
                     }
-                },
-                &controls,
-                &input.generation,
-                &preferences,
-                &mut |_| {},
-                &mut |_| panic!("both profiles smooth their primary wheel"),
-            );
+                };
+                let old_epoch = input.wheel_profile_epoch();
+                for _ in 0..3 {
+                    assert!(submit());
+                }
+
+                let at = Instant::now();
+                let mut step = 0;
+                run_worker(
+                    |deadline| {
+                        step += 1;
+                        match step {
+                            1 | 2 => {
+                                let mut tick = queued_input(&commands);
+                                tick.output = ScrollOutputMode::Smooth {
+                                    at: if step == 1 {
+                                        at
+                                    } else {
+                                        at + super::super::FRAME_PERIOD
+                                    },
+                                };
+                                Ok(ScrollCommand::Input(tick))
+                            }
+                            3 => {
+                                assert!(deadline.is_some(), "the first app has active motion");
+                                focus(&mut orch, "browser");
+                                if switch_back {
+                                    focus(&mut orch, "editor");
+                                }
+                                assert!(preferences.main_wheel_smooth_scroll_enabled());
+                                Ok(ScrollCommand::Wake)
+                            }
+                            4 => {
+                                assert_eq!(deadline, None, "old animation must end at the switch");
+                                Ok(ScrollCommand::Input(queued_input(&commands)))
+                            }
+                            5 => {
+                                assert_eq!(deadline, None, "old queued tick must be discarded");
+                                if thumb {
+                                    assert!(
+                                        input.try_hidpp_scroll(&session, tick, old_epoch),
+                                        "consumed stale reports must not fall back to injection"
+                                    );
+                                    assert!(matches!(
+                                        commands.try_recv(),
+                                        Err(mpsc::TryRecvError::Empty)
+                                    ));
+                                }
+                                assert!(submit());
+                                Ok(ScrollCommand::Input(queued_input(&commands)))
+                            }
+                            _ => {
+                                assert!(deadline.is_some(), "new app's wheel tick starts fresh");
+                                Err(mpsc::RecvTimeoutError::Disconnected)
+                            }
+                        }
+                    },
+                    &controls,
+                    &input.generation,
+                    &preferences,
+                    &mut |_| {},
+                    &mut |_| panic!("both profiles smooth their primary wheel"),
+                );
+            }
         }
     }
 
     #[test]
-    fn application_switch_preserves_active_and_queued_horizontal_hook_motion() {
-        let preferences = preferences(true, 14);
+    fn legacy_global_smoothing_preserves_active_and_queued_horizontal_motion_across_apps() {
+        use crate::observable::ObservableState;
+        use crate::orchestrator::Orchestrator;
+        use openlogi_core::app::ForegroundApp;
+        use openlogi_core::config::Config;
+        let mut config = Config::default();
+        config.app_settings.smooth_scroll = true;
+        let mut orch = Orchestrator::new(config, Arc::new(ObservableState::new("test".into())));
+        orch.set_current_app(Some(ForegroundApp::unnamed("browser".into())));
+        let preferences = orch.shared().scroll_preferences;
         let (input, commands, controls) = standalone_input(3, Arc::clone(&preferences));
         for _ in 0..3 {
             assert!(input.try_hook_scroll(ScrollDelta::wheel_ticks(1.0, 0.0)));
@@ -1871,22 +2082,13 @@ mod tests {
                         deadline.is_some(),
                         "horizontal motion is active before the switch"
                     );
-                    preferences.publish(
-                        Some("editor"),
-                        APP_SMOOTHING,
-                        ScrollSettings {
-                            smooth_scroll: true,
-                            main_wheel_smooth_scroll: false,
-                            vertical_sensitivity: sensitivity(14),
-                            main_wheel_vertical_sensitivity: sensitivity(14),
-                        },
-                    );
+                    orch.set_current_app(Some(ForegroundApp::unnamed("editor".into())));
                     Ok(ScrollCommand::Wake)
                 } else if step <= 4 {
                     if step == 4 {
                         assert!(
                             deadline.is_some(),
-                            "an application main-wheel change must retain active horizontal motion"
+                            "legacy global smoothing keeps horizontal motion across application switches"
                         );
                     }
                     Ok(ScrollCommand::Input(
@@ -1916,6 +2118,274 @@ mod tests {
         );
     }
 
+    #[test]
+    fn changing_one_thumb_dispatch_retires_its_full_queue_without_stopping_other_devices() {
+        use openlogi_inject::SmoothScrollPhase::{Began, Cancelled, Changed};
+
+        let preferences = preferences(false, 14);
+        let (input, commands, controls) = standalone_input(2, Arc::clone(&preferences));
+        let first = HidppSessionId::with_epoch("mouse-a", 7);
+        let other = HidppSessionId::with_epoch("mouse-b", 8);
+        let tick = |n| ScrollDelta::wheel_ticks(n, 0.0);
+        assert!(input.submit_thumb(&first, tick(1.0)));
+        let mut output = Vec::new();
+        let mut step = 0;
+        run_worker(
+            |deadline| {
+                step += 1;
+                match step {
+                    1 | 4 => {}
+                    2 => {
+                        assert!(deadline.is_some(), "first device has an open thumb gesture");
+                        assert!(input.submit_thumb(&first, tick(2.0)));
+                        assert!(input.submit_thumb(&other, tick(4.0)));
+                        input.cancel_hidpp_thumb(&first);
+                    }
+                    3 => assert!(input.submit_thumb(&first, tick(8.0))),
+                    _ => return Err(mpsc::RecvTimeoutError::Disconnected),
+                }
+                Ok(ScrollCommand::Input(queued_input(&commands)))
+            },
+            &controls,
+            &input.generation,
+            &preferences,
+            &mut |frame| output.push((frame.delta.x, frame.phase)),
+            &mut |_| panic!("synthetic thumb ticks are phased"),
+        );
+        assert_eq!(
+            output,
+            [
+                (1.0, Began),
+                (0.0, Cancelled),
+                (4.0, Began),
+                (8.0, Changed),
+                (0.0, Cancelled)
+            ]
+        );
+    }
+
+    #[derive(Clone, Copy)]
+    enum TestWheel {
+        Thumb,
+        Main,
+        Held,
+    }
+
+    /// The production input handle and queue driven with a logical clock.
+    struct WheelTrace<'a> {
+        input: &'a ScrollInputHandle,
+        commands: &'a mpsc::Receiver<ScrollCommand>,
+        session: HidppSessionId,
+        start: Instant,
+    }
+
+    impl<'a> WheelTrace<'a> {
+        fn new(input: &'a ScrollInputHandle, commands: &'a mpsc::Receiver<ScrollCommand>) -> Self {
+            Self {
+                input,
+                commands,
+                session: HidppSessionId::with_epoch("mouse", 1),
+                start: Instant::now(),
+            }
+        }
+
+        fn tick(&self, wheel: TestWheel, distance: f64, offset: Duration) -> ScrollCommand {
+            let side = ScrollDelta::wheel_ticks(distance, 0.0);
+            match wheel {
+                TestWheel::Main => self
+                    .input
+                    .try_hidpp_wheel_scroll(
+                        &self.session,
+                        ScrollDelta::wheel_ticks(0.0, distance),
+                        None,
+                    )
+                    .expect("diverted device wheel is eased without momentum"),
+                TestWheel::Thumb => assert!(self.input.submit_thumb(&self.session, side)),
+                TestWheel::Held => assert!(self.input.try_hidpp_held_scroll(&self.session, side)),
+            }
+            let mut tick = queued_input(self.commands);
+            match &mut tick.output {
+                ScrollOutputMode::Smooth { at }
+                | ScrollOutputMode::Phased { at }
+                | ScrollOutputMode::Eased { at, .. } => *at = self.start + offset,
+                ScrollOutputMode::Direct => panic!("trace expects the animation or gesture worker"),
+            }
+            ScrollCommand::Input(tick)
+        }
+    }
+
+    #[test]
+    fn app_and_desktop_swipes_cancel_in_order_without_stopping_the_device_main_wheel() {
+        use super::super::FrameKind::{Eased, Phased};
+        use crate::observable::ObservableState;
+        use crate::orchestrator::Orchestrator;
+        use TestWheel::{Held, Main, Thumb};
+        use openlogi_core::app::ForegroundApp;
+        use openlogi_core::config::Config;
+        use openlogi_inject::SmoothScrollPhase::{Began, Cancelled, Changed, Ended};
+
+        let focus = |orch: &mut Orchestrator, app: Option<&str>| {
+            orch.set_current_app(app.map(|app| ForegroundApp::unnamed(app.to_owned())));
+        };
+        let mut config = Config::default();
+        let thumb_sensitivity = ThumbwheelSensitivity::try_new(28).expect("valid test sensitivity");
+        for app in ["editor", "browser"] {
+            config.set_app_thumbwheel_sensitivity(app, thumb_sensitivity);
+        }
+        let mut orch = Orchestrator::new(
+            config.clone(),
+            Arc::new(ObservableState::new("test".into())),
+        );
+        focus(&mut orch, Some("editor"));
+        let prefs = orch.shared().scroll_preferences;
+        let (input, commands, controls) = standalone_input(1, Arc::clone(&prefs));
+        let trace = WheelTrace::new(&input, &commands);
+
+        let mut frames = Vec::new();
+        let mut step = 0;
+        run_worker(
+            |_| {
+                step += 1;
+                let time = super::super::FRAME_PERIOD * step;
+                Ok(match step {
+                    1 => trace.tick(Main, 4.0, Duration::ZERO),
+                    2 => trace.tick(Main, 4.0, super::super::ANIMATION_DURATION / 2),
+                    3 => trace.tick(Thumb, 2.0, time),
+                    4 => trace.tick(Held, -1.0, time),
+                    5 => {
+                        let stale = trace.tick(Thumb, 100.0, time);
+                        focus(&mut orch, None);
+                        stale
+                    }
+                    6 => trace.tick(Held, 3.0, time),
+                    7 => {
+                        let stale = trace.tick(Held, 100.0, time);
+                        focus(&mut orch, Some("browser"));
+                        stale
+                    }
+                    8 => trace.tick(Thumb, 4.0, time),
+                    9 => trace.tick(Held, -2.0, time),
+                    10 => {
+                        focus(&mut orch, Some("editor"));
+                        trace.tick(Thumb, -5.0, time)
+                    }
+                    11 => trace.tick(Main, 4.0, super::super::ANIMATION_DURATION * 2),
+                    12 => {
+                        config.remove_wheel_scroll_profile("editor");
+                        config.remove_wheel_scroll_profile("browser");
+                        orch.reload_config(config.clone());
+                        ScrollCommand::Wake
+                    }
+                    _ => return Err(mpsc::RecvTimeoutError::Disconnected),
+                })
+            },
+            &controls,
+            &input.generation,
+            &prefs,
+            &mut |frame| frames.push(frame.dispatch(|d, p| (Eased, p, d), |d, p| (Phased, p, d))),
+            &mut |_| panic!("only the physical main wheel and two phased producers are active"),
+        );
+        let x = |distance| ScrollDelta::wheel_ticks(distance, 0.0);
+        let y = |distance| ScrollDelta::wheel_ticks(0.0, distance);
+        assert_eq!(
+            frames,
+            [
+                (Eased, Began, y(2.0)),
+                (Phased, Began, x(2.0)),
+                (Phased, Changed, x(-1.0)),
+                (Phased, Cancelled, x(0.0)),
+                (Phased, Began, x(3.0)),
+                (Phased, Cancelled, x(0.0)),
+                (Phased, Began, x(4.0)),
+                (Phased, Changed, x(-2.0)),
+                (Phased, Cancelled, x(0.0)),
+                (Phased, Began, x(-5.0)),
+                (Eased, Ended, y(6.0)),
+                (Phased, Cancelled, x(0.0)),
+            ]
+        );
+        assert!(!prefs.load().settings.has_profiles);
+    }
+
+    #[test]
+    fn profiled_thumb_swipe_stays_separate_from_held_and_device_easing() {
+        use super::super::FrameKind::{Eased, Phased};
+        use openlogi_inject::SmoothScrollPhase::{Began, Cancelled, Changed, Ended};
+
+        let preferences = preferences(true, 14);
+        preferences.publish(
+            Some("game"),
+            APP_SMOOTHING,
+            None,
+            ScrollSettings {
+                has_profiles: true,
+                smooth_scroll: true,
+                main_wheel_smooth_scroll: false,
+                vertical_sensitivity: sensitivity(14),
+                main_wheel_vertical_sensitivity: sensitivity(14),
+            },
+        );
+        for held in [false, true] {
+            for thumb_first in [false, true] {
+                let (input, commands, controls) = standalone_input(1, Arc::clone(&preferences));
+                let trace = WheelTrace::new(&input, &commands);
+                let thumb = |at| trace.tick(TestWheel::Thumb, 1.0, at);
+                let other = |at| {
+                    trace.tick(
+                        if held {
+                            TestWheel::Held
+                        } else {
+                            TestWheel::Main
+                        },
+                        2.0,
+                        at,
+                    )
+                };
+                let at = Duration::ZERO;
+                let mut script = Vec::new();
+                if thumb_first {
+                    script.push(thumb(at));
+                }
+                script.push(other(at));
+                script.push(other(at + super::super::ANIMATION_DURATION / 2));
+                if !thumb_first {
+                    script.push(thumb(at + super::super::ANIMATION_DURATION / 2));
+                }
+                script.push(thumb(at + super::super::ANIMATION_DURATION * 3 / 4));
+                script.push(other(at + super::super::ANIMATION_DURATION * 2));
+                let mut script = script.into_iter();
+                let mut frames = Vec::new();
+                run_worker(
+                    |_| script.next().ok_or(mpsc::RecvTimeoutError::Disconnected),
+                    &controls,
+                    &input.generation,
+                    &preferences,
+                    &mut |frame| frames.push((frame.kind, frame.phase, frame.delta)),
+                    &mut |_| panic!("the other wheel uses smoothing"),
+                );
+                let swipe: Vec<_> = frames
+                    .iter()
+                    .filter(|(kind, ..)| *kind == Phased)
+                    .map(|(_, phase, d)| (*phase, d.x, d.y))
+                    .collect();
+                assert_eq!(
+                    swipe,
+                    [
+                        (Began, 1.0, 0.0),
+                        (Changed, 1.0, 0.0),
+                        (Cancelled, 0.0, 0.0)
+                    ]
+                );
+                let motion: Vec<_> = frames
+                    .iter()
+                    .filter(|(kind, ..)| *kind == Eased)
+                    .map(|(_, phase, d)| (*phase, if held { d.x } else { d.y }))
+                    .collect();
+                assert_eq!(motion, [(Began, 1.0), (Ended, 3.0)]);
+            }
+        }
+    }
+
     /// The thumb wheel and the diverted main wheel of one session are
     /// separate sources, so one's momentum and easing never reach the
     /// other's motion — and both belong to the session its cancellation
@@ -1924,7 +2394,7 @@ mod tests {
     fn the_main_and_thumb_wheels_are_separate_sources_of_one_session() {
         let (input, commands, _controls) = standalone_input(2, preferences(true, 14));
         let session = HidppSessionId::with_epoch("mouse-a", 7);
-        assert!(input.try_hidpp_scroll(&session, ScrollDelta::wheel_ticks(1.0, 0.0)));
+        assert!(input.submit_thumb(&session, ScrollDelta::wheel_ticks(1.0, 0.0)));
         input
             .try_hidpp_wheel_scroll(&session, ScrollDelta::wheel_ticks(0.0, 1.0), None)
             .expect("the main wheel's tick is queued");
@@ -1958,8 +2428,8 @@ mod tests {
         let (input, commands, controls) = standalone_input(2, Arc::clone(&preferences));
         let cancelled = HidppSessionId::with_epoch("mouse-a", 7);
         let survivor = HidppSessionId::with_epoch("mouse-b", 3);
-        assert!(input.try_hidpp_scroll(&cancelled, ScrollDelta::wheel_ticks(1.0, 0.0)));
-        assert!(input.try_hidpp_scroll(&survivor, ScrollDelta::wheel_ticks(0.0, 1.0)));
+        assert!(input.submit_thumb(&cancelled, ScrollDelta::wheel_ticks(1.0, 0.0)));
+        assert!(input.submit_thumb(&survivor, ScrollDelta::wheel_ticks(0.0, 1.0)));
 
         input.cancel_hidpp_session(&cancelled);
         assert_eq!(
@@ -2022,8 +2492,11 @@ mod tests {
         let successor = HidppSessionId::with_epoch("mouse-a", 8);
         let input = |session: &HidppSessionId, generation| ScrollInput {
             generation,
-            main_wheel_epoch: None,
-            source: ScrollSource::Hidpp(session.clone(), HidppWheel::Thumb),
+            profile_epoch: None,
+            source: ScrollSource::Hidpp(
+                session.clone(),
+                HidppWheel::Thumb(ThumbDispatch::default()),
+            ),
             impulse: WheelDelta { x: 0.0, y: 1.0 },
             output: ScrollOutputMode::Direct,
         };
@@ -2078,8 +2551,11 @@ mod tests {
         commands
             .send(ScrollCommand::Input(ScrollInput {
                 generation: 1,
-                main_wheel_epoch: None,
-                source: ScrollSource::Hidpp(session.clone(), HidppWheel::Thumb),
+                profile_epoch: None,
+                source: ScrollSource::Hidpp(
+                    session.clone(),
+                    HidppWheel::Thumb(ThumbDispatch::default()),
+                ),
                 impulse: WheelDelta { x: 0.0, y: 1.0 },
                 output: ScrollOutputMode::Smooth { at: Instant::now() },
             }))
@@ -2133,8 +2609,11 @@ mod tests {
         let direct = |session: &HidppSessionId, generation, y| {
             Ok(ScrollCommand::Input(ScrollInput {
                 generation,
-                main_wheel_epoch: None,
-                source: ScrollSource::Hidpp(session.clone(), HidppWheel::Thumb),
+                profile_epoch: None,
+                source: ScrollSource::Hidpp(
+                    session.clone(),
+                    HidppWheel::Thumb(ThumbDispatch::default()),
+                ),
                 impulse: WheelDelta { x: 0.0, y },
                 output: ScrollOutputMode::Direct,
             }))

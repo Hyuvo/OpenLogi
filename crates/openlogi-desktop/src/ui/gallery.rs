@@ -425,7 +425,7 @@ impl ComponentGallery {
             cx,
         );
         gallery_panel(
-            "ProfileTab / main-wheel profile scope",
+            "ProfileTab / wheel profile scope",
             IconName::Eye,
             v_flex()
                 .gap_3()

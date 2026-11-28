@@ -37,8 +37,7 @@ use crate::features::pointer::dpi::DpiPanel;
 use crate::features::pointer::momentum::{MomentumPanel, confirm_turning_off_with_smooth_wheel};
 use crate::features::pointer::smartshift::SmartShiftPanel;
 use crate::features::profiles::{
-    AppCatalogPicker, ProfileIconCache, WheelProfileEditor, action_ring_profile_scope_bar,
-    button_profile_scope_bar,
+    AppCatalogPicker, ProfileIconCache, action_ring_profile_scope_bar, button_profile_scope_bar,
 };
 use crate::state::{AppState, BindingLayer, DeviceRecord, Load, StateEvents};
 use crate::ui::battery::BatteryIndicator;
@@ -47,6 +46,7 @@ use crate::ui::theme::{
     self, ContentWidth, DETAIL_RAIL_W, HEADER_H, Palette, PressableStyle as _, SCREEN_PAD,
     SelectableStyle as _, Typography as _,
 };
+use crate::windows::settings::{self, SettingsPage};
 
 mod backlight;
 mod easy_switch;
@@ -108,7 +108,6 @@ pub(super) struct DetailPanels<'a> {
     pub dpi_panel: &'a gpui::Entity<DpiPanel>,
     pub smartshift_panel: &'a gpui::Entity<SmartShiftPanel>,
     pub momentum_panel: &'a gpui::Entity<MomentumPanel>,
-    pub wheel_profile_editor: &'a gpui::Entity<WheelProfileEditor>,
     pub lighting_panel: &'a gpui::Entity<LightingPanel>,
     pub camera_preview: &'a gpui::Entity<CameraPreview>,
     pub camera_controls: &'a gpui::Entity<CameraControlsPanel>,
@@ -404,30 +403,9 @@ fn action_ring_tab(
         ))
 }
 
-/// App-wide wheel profiles sit above the selected mouse's hardware controls.
+/// The selected device's Pointer controls. App-wide wheel profiles open in General.
 fn pointer_tab(panels: &DetailPanels<'_>, cx: &mut Context<AppView>) -> impl IntoElement {
     let pal = theme::palette(cx);
-    let profile_title = tr!("pointer.app_wheel_profiles");
-    let device_title = tr!("pointer.this_device");
-    let profiles = PanelCard::new(
-        profile_title.clone(),
-        Icon::empty().path("action-icons/layout-grid.svg"),
-        v_flex()
-            .w_full()
-            .min_w_0()
-            .gap_3()
-            .id("pointer-wheel-profile-section")
-            .role(Role::Group)
-            .aria_label(profile_title)
-            .debug_selector(|| "pointer-wheel-profile-section".into())
-            .child(
-                div()
-                    .text_caption()
-                    .text_color(pal.text_muted)
-                    .child(tr!("pointer.app_wheel_profiles_description")),
-            )
-            .child(panels.wheel_profile_editor.clone()),
-    );
     let device_controls = h_flex()
         .w_full()
         .items_stretch()
@@ -471,27 +449,7 @@ fn pointer_tab(panels: &DetailPanels<'_>, cx: &mut Context<AppView>) -> impl Int
                 ),
             ),
         );
-    tab_body(
-        DetailTab::Pointer,
-        ContentWidth::Large,
-        v_flex().w_full().min_w_0().gap_5().child(profiles).child(
-            v_flex()
-                .w_full()
-                .min_w_0()
-                .gap_3()
-                .id("pointer-device-settings")
-                .role(Role::Group)
-                .aria_label(device_title.clone())
-                .debug_selector(|| "pointer-device-settings".into())
-                .child(
-                    div()
-                        .text_heading()
-                        .text_color(pal.text_primary)
-                        .child(device_title),
-                )
-                .child(device_controls),
-        ),
-    )
+    tab_body(DetailTab::Pointer, ContentWidth::Large, device_controls)
 }
 
 fn onboard_card(pal: Palette, cx: &mut Context<AppView>) -> Option<impl IntoElement> {
@@ -750,9 +708,20 @@ fn scrolling_card(pal: Palette, cx: &mut Context<AppView>) -> impl IntoElement {
         Icon::empty().path("action-icons/mouse.svg"),
         v_flex()
             .gap_4()
+            .child(wheel_profiles_link())
             .child(inversion_row)
             .child(resolution_row)
             .child(smooth_wheel_row(pal, smooth_wheel, hires)),
+    )
+}
+
+fn wheel_profiles_link() -> impl IntoElement {
+    h_flex().child(
+        Button::new("pointer-edit-app-wheel-profiles")
+            .small()
+            .label(tr!("pointer.edit_app_wheel_profiles"))
+            .debug_selector(|| "pointer-edit-app-wheel-profiles".into())
+            .on_click(|_, _, cx| settings::open_at(SettingsPage::WheelProfiles, cx)),
     )
 }
 

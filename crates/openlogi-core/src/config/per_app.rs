@@ -1,4 +1,4 @@
-//! Per-application profiles: device button overrides, software main-wheel
+//! Per-application profiles: device button overrides, software wheel
 //! settings, and how the application in front is matched to them.
 //!
 //! An override replaces a whole button with a single action. Editing addresses
@@ -9,7 +9,7 @@
 
 use std::collections::BTreeMap;
 
-use super::{Config, VerticalScrollSensitivity};
+use super::{Config, ThumbwheelSensitivity, VerticalScrollSensitivity};
 use crate::app::{overlay_for, profile_key_for};
 use crate::binding::{Action, Binding, ButtonId};
 
@@ -22,7 +22,7 @@ pub struct WheelScrollOverrides {
     pub vertical_sensitivity: bool,
 }
 
-/// Effective software settings for the ordinary OS main wheel in one app.
+/// Effective software wheel smoothing and ordinary vertical sensitivity in one app.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct WheelScrollProfile<'a> {
     /// The current mouse-target app when any software wheel profiles exist.
@@ -31,16 +31,54 @@ pub struct WheelScrollProfile<'a> {
     pub app: Option<&'a str>,
     /// The fields this app overrides independently of the global settings.
     pub overrides: WheelScrollOverrides,
-    /// Whether the OS hook eases discrete main-wheel ticks.
+    /// Whether eligible OS wheel ticks and captured thumb-wheel scrolling are eased.
     pub smooth_scroll: bool,
-    /// The multiplier applied to each tick's vertical component.
+    /// Distance setting for the vertical component of ordinary OS wheel ticks.
     pub vertical_sensitivity: VerticalScrollSensitivity,
 }
 
+/// Effective thumb-wheel settings for one device and mouse-target application.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ThumbwheelProfile<'a> {
+    /// The actual target app while software wheel profiles are configured.
+    /// Every app then owns its thumb-wheel input, even when its value is inherited.
+    pub app: Option<&'a str>,
+    /// Whether a matching application profile supplied the sensitivity.
+    pub overridden: bool,
+    /// Effective scroll speed and discrete-action responsiveness for this wheel.
+    pub sensitivity: ThumbwheelSensitivity,
+}
+
 impl Config {
-    /// Resolve each software main-wheel setting against its own profiles,
-    /// then fall back to its global setting. Diverted HID++ wheels use their
-    /// existing settings independently of this profile.
+    /// Resolve the thumb-wheel sensitivity for this app, falling back to the
+    /// device's setting, then to the global setting. With no matching profile
+    /// the device retains the scroll speed and action threshold of older configs.
+    #[must_use]
+    pub fn thumbwheel_profile_for<'a>(
+        &self,
+        device_key: Option<&str>,
+        app: Option<&'a str>,
+    ) -> ThumbwheelProfile<'a> {
+        let profiles = &self.app_settings.per_app_thumbwheel_sensitivity;
+        let matched = app.and_then(|id| overlay_for(profiles, &self.apps, id));
+        let sensitivity = matched
+            .copied()
+            .or_else(|| {
+                self.devices
+                    .get(device_key?)
+                    .and_then(|device| device.thumbwheel_sensitivity)
+            })
+            .unwrap_or(self.app_settings.thumbwheel_sensitivity);
+        ThumbwheelProfile {
+            app: self.wheel_profile_target(app),
+            overridden: matched.is_some(),
+            sensitivity,
+        }
+    }
+
+    /// Resolve software wheel smoothing and OS vertical sensitivity against
+    /// their own profiles, then fall back to their global settings. The
+    /// hardware-diverted main wheel retains its per-device smoothing switch.
     #[must_use]
     pub fn wheel_scroll_profile_for<'a>(&self, app: Option<&'a str>) -> WheelScrollProfile<'a> {
         let settings = &self.app_settings;
@@ -54,10 +92,7 @@ impl Config {
             )
         });
         WheelScrollProfile {
-            app: app.filter(|_| {
-                !settings.per_app_smooth_scroll.is_empty()
-                    || !settings.per_app_vertical_scroll_sensitivity.is_empty()
-            }),
+            app: self.wheel_profile_target(app),
             overrides: WheelScrollOverrides {
                 smooth_scroll: smooth.is_some(),
                 vertical_sensitivity: sensitivity.is_some(),
@@ -69,7 +104,19 @@ impl Config {
         }
     }
 
-    /// Whether ordinary main-wheel input for `app` is smoothed in software.
+    /// Whether any application has a software wheel override, even when
+    /// the current mouse target has no application identity.
+    #[must_use]
+    pub fn has_wheel_scroll_profiles(&self) -> bool {
+        self.wheel_scroll_profile_keys().next().is_some()
+    }
+
+    /// Without app wheel rules the old global input lifetime spans app switches.
+    fn wheel_profile_target<'a>(&self, app: Option<&'a str>) -> Option<&'a str> {
+        app.filter(|_| self.has_wheel_scroll_profiles())
+    }
+
+    /// Whether eligible wheel input for `app` is smoothed in software.
     #[must_use]
     pub fn smooth_scroll_for(&self, app: Option<&str>) -> bool {
         self.wheel_scroll_profile_for(app).smooth_scroll
@@ -119,25 +166,50 @@ impl Config {
             .is_some()
     }
 
-    /// Each key with at least one software main-wheel setting, once.
+    /// Save the thumb-wheel sensitivity for this exact app key, including
+    /// an explicit 1×. Returns whether the stored override changed.
+    pub fn set_app_thumbwheel_sensitivity(
+        &mut self,
+        app: &str,
+        sensitivity: ThumbwheelSensitivity,
+    ) -> bool {
+        self.app_settings
+            .per_app_thumbwheel_sensitivity
+            .insert(app.to_owned(), sensitivity)
+            != Some(sensitivity)
+    }
+
+    /// Clear the thumb-wheel sensitivity at this exact key, restoring inheritance.
+    pub fn remove_app_thumbwheel_sensitivity(&mut self, app: &str) -> bool {
+        self.app_settings
+            .per_app_thumbwheel_sensitivity
+            .remove(app)
+            .is_some()
+    }
+
+    /// Each key with at least one software wheel setting, once.
     pub fn wheel_scroll_profile_keys(&self) -> impl Iterator<Item = &str> {
         let settings = &self.app_settings;
-        settings
-            .per_app_smooth_scroll
+        let smooth = &settings.per_app_smooth_scroll;
+        let vertical = &settings.per_app_vertical_scroll_sensitivity;
+        let thumb = &settings.per_app_thumbwheel_sensitivity;
+        smooth
             .keys()
+            .chain(vertical.keys().filter(|key| !smooth.contains_key(*key)))
             .chain(
-                settings
-                    .per_app_vertical_scroll_sensitivity
+                thumb
                     .keys()
-                    .filter(|key| !settings.per_app_smooth_scroll.contains_key(*key)),
+                    .filter(|key| !smooth.contains_key(*key) && !vertical.contains_key(*key)),
             )
             .map(String::as_str)
     }
 
-    /// Clear both software main-wheel settings for this exact profile key.
+    /// Clear all software wheel settings for this exact profile key.
     pub fn remove_wheel_scroll_profile(&mut self, app: &str) -> bool {
-        let removed_smooth = self.remove_app_smooth_scroll(app);
-        self.remove_app_vertical_scroll_sensitivity(app) || removed_smooth
+        let smooth = self.remove_app_smooth_scroll(app);
+        let vertical = self.remove_app_vertical_scroll_sensitivity(app);
+        let thumb = self.remove_app_thumbwheel_sensitivity(app);
+        smooth || vertical || thumb
     }
 
     /// Resolve the effective binding map for `device_key`, overlaying the

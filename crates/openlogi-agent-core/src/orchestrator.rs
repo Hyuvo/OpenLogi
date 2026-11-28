@@ -1315,11 +1315,15 @@ impl Orchestrator {
     }
 
     fn publish_scroll_preferences(&self) {
-        let profile = self.config.wheel_scroll_profile_for(self.mouse_context().0);
+        let app = self.mouse_context().0;
+        let profile = self.config.wheel_scroll_profile_for(app);
+        let thumb = self.config.thumbwheel_profile_for(None, app);
         self.shared.scroll_preferences.publish(
             profile.app,
             profile.overrides,
+            thumb.overridden.then_some(thumb.sensitivity),
             ScrollSettings {
+                has_profiles: self.config.has_wheel_scroll_profiles(),
                 smooth_scroll: self.config.app_settings.smooth_scroll,
                 main_wheel_smooth_scroll: profile.smooth_scroll,
                 main_wheel_vertical_sensitivity: profile.vertical_sensitivity,
@@ -1567,6 +1571,7 @@ impl Orchestrator {
             let mut plan = plan_for_device(
                 &self.config,
                 PlanDevice {
+                    capabilities: dev.capabilities,
                     physical_key,
                     config_key: &dev.config_key,
                     route,
@@ -1578,6 +1583,8 @@ impl Orchestrator {
             );
             plan.dispatch.pointer =
                 self.pointer_selection(Some(&dev.config_key), app, pointer_target);
+            plan.dispatch.wheel_profile_epoch =
+                self.shared.scroll_preferences.wheel_profile_epoch();
             plan.dispatch.invert_wheel = wheel_inverted(&self.config, dev);
             plan.target.spec.divert_main_wheel =
                 main_wheel_divert(&self.config, dev, self.os_mouse_hook_available);

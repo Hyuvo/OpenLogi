@@ -1,9 +1,8 @@
-# Owner: Config::wheel_scroll_profile_for in config/per_app.rs. Both main-wheel
-# settings resolve their profile and global fallback there.
+# config/per_app.rs owns wheel profile presence and effective settings.
 id: core-app-smooth-scroll-owner
 language: rust
 severity: error
-message: Config::wheel_scroll_profile_for owns software main-wheel profile resolution; use the effective settings it returns.
+message: Use Config::has_wheel_scroll_profiles for profile presence and Config::wheel_scroll_profile_for or Config::thumbwheel_profile_for for effective settings.
 files:
   - crates/**/*.rs
 ignores:
@@ -12,6 +11,8 @@ ignores:
   - "**/tests/**"
 rule:
   any:
+    - pattern: $CONFIG.wheel_scroll_profile_keys().next().is_some()
+    - pattern: $CONFIG.wheel_scroll_profile_keys().next().is_none()
     - pattern: $SETTINGS.$FIELD.get($$$)
     - pattern: $SETTINGS.$FIELD[$APP]
     - all:
@@ -21,4 +22,4 @@ rule:
             regex: '(^|::)(overlay_for|profile_key_for)$'
 constraints:
   FIELD:
-    regex: '^(per_app_smooth_scroll|per_app_vertical_scroll_sensitivity)$'
+    regex: '^(per_app_smooth_scroll|per_app_vertical_scroll_sensitivity|per_app_thumbwheel_sensitivity)$'

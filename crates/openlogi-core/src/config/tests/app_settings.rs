@@ -175,6 +175,82 @@ fn older_wheel_profiles_inherit_the_saved_global_distance() {
 }
 
 #[test]
+fn independent_thumbwheel_sensitivity_survives_a_config_save() {
+    let config: Config = toml::from_str(
+        r"schema_version = 14
+[app_settings]
+thumbwheel_sensitivity = 28
+[devices.mouse]
+thumbwheel_sensitivity = 42
+[app_settings.per_app_thumbwheel_sensitivity]
+Game = 14
+",
+    )
+    .expect("parse app and device thumbwheel sensitivity");
+    let mut restored = write_and_read(&config);
+    let game = restored.thumbwheel_profile_for(Some("mouse"), Some("Game"));
+    assert_eq!(game.sensitivity, ThumbwheelSensitivity::DEFAULT);
+    assert!(game.overridden);
+    assert_eq!(game.app, Some("Game"));
+    for (device, expected) in [(Some("mouse"), 42), (Some("other"), 28), (None, 28)] {
+        let profile = restored.thumbwheel_profile_for(device, Some("Safari"));
+        assert_eq!(profile.app, Some("Safari"));
+        assert!(!profile.overridden);
+        assert_eq!(u8::from(profile.sensitivity), expected);
+    }
+    assert_eq!(
+        restored.wheel_scroll_profile_for(Some("Safari")).app,
+        Some("Safari")
+    );
+    assert_eq!(
+        restored.wheel_scroll_profile_for(Some("Safari")).overrides,
+        WheelScrollOverrides::default()
+    );
+    let body = toml::to_string_pretty(&restored).expect("serialize");
+    assert!(body.contains("[app_settings.per_app_thumbwheel_sensitivity]"));
+    assert!(restored.remove_app_thumbwheel_sensitivity("Game"));
+    assert!(!restored.remove_app_thumbwheel_sensitivity("Game"));
+    let game = restored.thumbwheel_profile_for(Some("mouse"), Some("Game"));
+    assert_eq!(u8::from(game.sensitivity), 42);
+    assert_eq!(
+        game.app, None,
+        "clearing the only wheel rule restores global input lifetime"
+    );
+}
+
+#[test]
+fn older_app_profiles_keep_device_and_global_thumbwheel_sensitivity() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("config.toml");
+    for (version, fields) in [
+        (11, ""),
+        (12, "[app_settings.per_app_smooth_scroll]\nEditor=true\n"),
+        (
+            13,
+            "[app_settings.per_app_vertical_scroll_sensitivity]\nEditor=7\n",
+        ),
+    ] {
+        fs::write(&path, format!("schema_version = {version}\n[app_settings]\nthumbwheel_sensitivity = 18\n[devices.mouse]\nthumbwheel_sensitivity = 21\n{fields}")).expect("write previous-version config");
+        let (config, mut file) = ConfigFile::load_from_path(&path).expect("load previous version");
+        for (device, expected) in [(Some("mouse"), 21), (None, 18)] {
+            let thumb = config.thumbwheel_profile_for(device, Some("Editor"));
+            assert_eq!(thumb.app, (version != 11).then_some("Editor"));
+            assert!(!thumb.overridden);
+            assert_eq!(u8::from(thumb.sensitivity), expected);
+        }
+        file.save(&config).expect("save updated schema");
+        let saved = fs::read_to_string(&path).expect("read");
+        assert!(saved.starts_with(&format!("schema_version = {SCHEMA_VERSION}\n")));
+        assert!(!saved.contains("per_app_thumbwheel_sensitivity"));
+        let reloaded = Config::load_from_path(&path).expect("reload");
+        assert_eq!(
+            reloaded.thumbwheel_profile_for(Some("mouse"), Some("Editor")),
+            config.thumbwheel_profile_for(Some("mouse"), Some("Editor"))
+        );
+    }
+}
+
+#[test]
 fn wheel_profile_edits_keep_each_exact_override_independent() {
     let mut cfg = Config::default();
     let native = VerticalScrollSensitivity::DEFAULT;
@@ -187,9 +263,12 @@ fn wheel_profile_edits_keep_each_exact_override_independent() {
     assert!(!cfg.set_app_smooth_scroll("Game", false));
     cfg.set_app_smooth_scroll("Editor", true);
     cfg.set_app_vertical_scroll_sensitivity("Browser", native);
+    assert!(cfg.set_app_thumbwheel_sensitivity("Game", ThumbwheelSensitivity::DEFAULT));
+    assert!(!cfg.set_app_thumbwheel_sensitivity("Game", ThumbwheelSensitivity::DEFAULT));
+    cfg.set_app_thumbwheel_sensitivity("Mail", ThumbwheelSensitivity::MIN);
     let mut keys = cfg.wheel_scroll_profile_keys().collect::<Vec<_>>();
     keys.sort_unstable();
-    assert_eq!(keys, ["Browser", "Editor", "Game"]);
+    assert_eq!(keys, ["Browser", "Editor", "Game", "Mail"]);
 
     assert!(cfg.remove_app_vertical_scroll_sensitivity("Game"));
     assert!(!cfg.remove_app_vertical_scroll_sensitivity("Game"));
@@ -208,6 +287,9 @@ fn wheel_profile_edits_keep_each_exact_override_independent() {
         "other wheel profiles still scope motion to its destination"
     );
     assert_eq!(game.overrides, WheelScrollOverrides::default());
+    assert!(!cfg.thumbwheel_profile_for(None, Some("Game")).overridden);
+    assert!(!cfg.wheel_scroll_profile_keys().any(|key| key == "Game"));
+    assert!(cfg.wheel_scroll_profile_keys().any(|key| key == "Mail"));
     assert!(cfg.wheel_scroll_profile_keys().any(|key| key == "Browser"));
     assert!(cfg.wheel_scroll_profile_keys().any(|key| key == "Editor"));
 }

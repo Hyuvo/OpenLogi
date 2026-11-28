@@ -144,7 +144,7 @@ impl SliderRow {
     }
 }
 
-/// The same labeled slider layout for a profile's vertical wheel and the global thumb wheel.
+/// The same labeled slider layout for a profile's vertical and horizontal wheels.
 pub(crate) fn sensitivity_row<T: SliderUnit + std::fmt::Display>(
     title: SharedString,
     description: SharedString,

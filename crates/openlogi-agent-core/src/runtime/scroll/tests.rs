@@ -7,8 +7,21 @@ use openlogi_core::config::{GlideShape, MomentumParams, MomentumScrolling};
 
 use super::*;
 
+impl ScrollEngine {
+    /// The existing global-mode traces all use the legacy swipe lifecycle.
+    fn phased_impulse(
+        &mut self,
+        source: ScrollSource,
+        impulse: WheelDelta,
+        at: Instant,
+        emit: &mut impl FnMut(ScrollFrame),
+    ) {
+        self.phased_impulse_on(source, impulse, at, WheelStream::Legacy, emit);
+    }
+}
+
 fn source() -> ScrollSource {
-    ScrollSource::current_hook(HookWheel::Primary)
+    ScrollSource::current_hook(SoftwareWheel::Primary)
 }
 
 /// The main wheel of a HID++ capture session.
@@ -21,9 +34,11 @@ fn hidpp_source(device_key: &str, epoch: u64) -> ScrollSource {
 
 /// The thumb wheel of a HID++ capture session.
 fn thumb_source(device_key: &str, epoch: u64) -> ScrollSource {
+    static DISPATCH: std::sync::LazyLock<ThumbDispatch> =
+        std::sync::LazyLock::new(ThumbDispatch::default);
     ScrollSource::Hidpp(
         HidppSessionId::with_epoch(device_key, epoch),
-        HidppWheel::Thumb,
+        HidppWheel::Thumb(DISPATCH.clone()),
     )
 }
 
@@ -658,6 +673,41 @@ fn smooth_output_inside_an_open_phased_gesture_stays_phased() {
     );
 }
 
+#[test]
+fn activating_profiles_releases_a_legacy_stream_held_only_by_the_thumb_timeout() {
+    let at = Instant::now();
+    let mut engine = ScrollEngine::default();
+    let mut frames = Vec::new();
+    let mut emit = |frame| frames.push(frame);
+    engine.impulse(hidpp_source("mouse", 1), wheel(0.0, 1.0), at, &mut emit);
+    let midway = at + ANIMATION_DURATION / 2;
+    engine.advance_due(midway, &mut emit);
+    engine.phased_impulse(thumb_source("mouse", 1), wheel(1.0, 0.0), midway, &mut emit);
+    engine.advance_due(at + ANIMATION_DURATION, &mut emit);
+    engine.cancel_destination_swipe(WheelStream::Legacy, &mut emit);
+    // With the last app profile removed, a legacy thumb tick owns a fresh gesture.
+    engine.phased_impulse(
+        thumb_source("mouse", 1),
+        wheel(1.0, 0.0),
+        at + ANIMATION_DURATION * 2,
+        &mut emit,
+    );
+    let terminal = frames[frames.len() - 2];
+    assert_eq!(
+        (terminal.kind, terminal.phase, terminal.delta),
+        (
+            FrameKind::Eased,
+            SmoothScrollPhase::Cancelled,
+            WheelDelta::ZERO
+        )
+    );
+    let next = frames.last().expect("next thumb tick");
+    assert_eq!(
+        (next.kind, next.phase),
+        (FrameKind::Phased, SmoothScrollPhase::Began)
+    );
+}
+
 /// The two injection entry points, recorded without posting a system event.
 #[derive(Debug, PartialEq)]
 enum PostedScroll {
@@ -1173,7 +1223,7 @@ fn only_the_smoothed_wheel_scrolls_in_pixels() {
     );
     let mut other = Vec::new();
     engine.impulse(
-        ScrollSource::current_hook(HookWheel::Primary),
+        ScrollSource::current_hook(SoftwareWheel::Primary),
         wheel(0.0, 1.0),
         start,
         &mut |f| other.push(f),

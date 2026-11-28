@@ -2,9 +2,8 @@
 
 use super::{
     App, AppState, Entity, IconName, InteractiveElement, ParentElement, SettingField, SettingGroup,
-    SettingItem, SettingPage, SharedString, SliderState, Styled, ThumbwheelSensitivity, theme,
+    SettingItem, SettingPage, SharedString, Styled, theme,
 };
-use crate::ui::slider_row::sensitivity_row;
 use crate::ui::theme::FocusRingStyle as _;
 use crate::ui::theme::PressableStyle as _;
 use crate::ui::theme::Typography as _;
@@ -18,7 +17,6 @@ use crate::features::profiles::WheelProfileEditor;
 use crate::platform::registration::ServiceStatus;
 
 pub(super) fn general_page(
-    thumbwheel: Entity<SliderState>,
     momentum: Entity<MomentumPanel>,
     wheel_profiles: Entity<WheelProfileEditor>,
     registration_status: ServiceStatus,
@@ -27,28 +25,7 @@ pub(super) fn general_page(
     let profile_group = SettingGroup::new()
         .title(profiles_title.clone())
         .description(tr!("pointer.app_wheel_profiles_description"))
-        .item(main_wheel_profile_item(wheel_profiles, profiles_title));
-    let thumb_title = tr!("pointer.global_scroll_sensitivity");
-    let thumb_group = SettingGroup::new()
-        .title(thumb_title.clone())
-        .description(tr!("pointer.global_scroll_sensitivity_description"))
-        .item(
-            SettingItem::render(move |_, _, cx| {
-                sensitivity_row(
-                    tr!("pointer.thumb_wheel_sensitivity"),
-                    tr!("pointer.thumbwheel_sensitivity_description"),
-                    &thumbwheel,
-                    ThumbwheelSensitivity::MAX,
-                    (ThumbwheelSensitivity::DEFAULT, tr!("common.default")),
-                    cx,
-                )
-            })
-            .keywords([
-                thumb_title,
-                tr!("pointer.thumb_wheel_sensitivity"),
-                tr!("pointer.thumbwheel_sensitivity_description"),
-            ]),
-        );
+        .item(wheel_profile_item(wheel_profiles, profiles_title));
     let group = SettingGroup::new();
     // Only macOS animates a desktop switch, so only macOS shows the switch.
     // `cfg!` keeps the item and its setter compiled, and used, everywhere.
@@ -107,7 +84,6 @@ pub(super) fn general_page(
         .icon(IconName::Settings)
         .resettable(false)
         .group(profile_group)
-        .group(thumb_group)
         .group(SettingGroup::new().item(mouse_profile_target_item()))
         .group(group)
         .group(momentum_group)
@@ -151,8 +127,8 @@ fn mouse_profile_target_item() -> SettingItem {
     .description(tr!("pointer.mouse_profile_target_description"))
 }
 
-/// Keep the selector and both main-wheel controls together, including in search results.
-fn main_wheel_profile_item(
+/// Keep the selector and all three wheel controls together, including in search results.
+fn wheel_profile_item(
     editor: Entity<WheelProfileEditor>,
     group_title: SharedString,
 ) -> SettingItem {
@@ -162,6 +138,8 @@ fn main_wheel_profile_item(
         tr!("pointer.smooth_scrolling"),
         tr!("pointer.vertical_scroll_sensitivity"),
         tr!("pointer.vertical_sensitivity_search_alias"),
+        tr!("pointer.horizontal_scroll_sensitivity"),
+        tr!("pointer.thumb_wheel_sensitivity"),
         tr!("profiles.profile"),
         tr!("profiles.profile", locale = "en"),
     ])
@@ -267,27 +245,38 @@ fn open_login_items_button(cx: &App) -> BaseButton {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::app::tests::{assert_main_wheel, click_control, set_slider};
+    use crate::app::tests::{assert_main_wheel, assert_slider_value, click_control, set_slider};
     use crate::services::{assets::AssetResolver, i18n::LOCALE_LOCK};
-    use crate::state::{ConfigPersistence, Sources};
+    use crate::state::{
+        ConfigPersistence, Sources,
+        tests::{KNOWN_MOUSE_KEY, direct_inventory},
+    };
     use crate::windows::{WindowRegistry, settings};
     use gpui::{
         AppContext as _, Bounds, Modifiers, TestAppContext, VisualTestContext, point, px, size,
     };
-    use openlogi_core::config::{Config, UiScale, VerticalScrollSensitivity};
+    use openlogi_core::config::{
+        Config, ThumbwheelSensitivity, UiScale, VerticalScrollSensitivity,
+    };
+    use openlogi_core::device::DeviceInventory;
 
     const SAFARI: &str = "com.apple.Safari";
     const GAME: &str = "com.netease.nshm";
+    const HORIZONTAL: &str = "Horizontal scroll sensitivity";
 
     fn open_scroll_settings(
         cx: &mut TestAppContext,
         config: Config,
         read_only: bool,
+        inventories: &[DeviceInventory],
     ) -> VisualTestContext {
         let handle = cx.update(|cx| {
             let (commands, _) = tokio::sync::mpsc::unbounded_channel();
             let resolver = AssetResolver::new();
-            let mut sources = Sources::in_memory(config, &resolver, commands);
+            let mut sources = Sources {
+                inventories,
+                ..Sources::in_memory(config, &resolver, commands)
+            };
             if read_only {
                 sources.persistence = ConfigPersistence::ReadOnly("read-only test".into());
             }
@@ -326,7 +315,8 @@ mod tests {
             theme::register_builtin_themes(cx);
         });
         for read_only in [false, true] {
-            let mut visual = open_scroll_settings(cx, Config::ephemeral(), read_only);
+            let mut visual = open_scroll_settings(cx, Config::ephemeral(), read_only, &[]);
+            visual.simulate_resize(size(px(920.), px(1000.)));
             add_recent_app(&mut visual, "scroll-profile:catalog-app:com.apple.Safari");
             visual.update(|_, cx| {
                 let state = AppState::try_read(cx).unwrap();
@@ -344,6 +334,18 @@ mod tests {
                 assert_eq!(
                     state.editing_vertical_scroll_sensitivity(),
                     VerticalScrollSensitivity::DEFAULT
+                );
+            });
+            click_control(&mut visual, "thumbwheel-profile-inheritance");
+            visual.update(|_, cx| {
+                let state = AppState::try_read(cx).unwrap();
+                assert_eq!(
+                    state.editing_thumbwheel_sensitivity_overridden(),
+                    !read_only
+                );
+                assert_eq!(
+                    state.editing_thumbwheel_sensitivity(),
+                    ThumbwheelSensitivity::DEFAULT
                 );
             });
             click_control(&mut visual, "smooth-scroll-profile-setting-control");
@@ -381,16 +383,32 @@ mod tests {
         config.app_settings.smooth_scroll = true;
         config.app_settings.vertical_scroll_sensitivity =
             VerticalScrollSensitivity::try_new(18).unwrap();
-        let mut visual = open_scroll_settings(cx, config, false);
+        config.set_selected_device(Some(KNOWN_MOUSE_KEY.into()));
+        config.set_device_thumbwheel_sensitivity(
+            KNOWN_MOUSE_KEY,
+            Some(ThumbwheelSensitivity::try_new(36).unwrap()),
+        );
+        let mut visual = open_scroll_settings(
+            cx,
+            config,
+            false,
+            &[
+                direct_inventory([0xa3, 0x93, 0xca, 0xe0]),
+                direct_inventory([1, 2, 3, 4]),
+            ],
+        );
         visual.simulate_resize(size(px(920.), px(1000.)));
         visual.update(|window, cx| window.draw(cx).clear(cx));
         assert_main_wheel(&mut visual, None, true, 18);
+        assert_slider_value(&mut visual, HORIZONTAL, 14);
 
         add_recent_app(&mut visual, "scroll-profile:catalog-app:com.netease.nshm");
         assert_main_wheel(&mut visual, Some(GAME), true, 18);
+        assert_slider_value(&mut visual, HORIZONTAL, 36);
         click_control(&mut visual, "smooth-scroll-profile-setting-control");
         set_slider(&mut visual, "Vertical scroll sensitivity", 14);
-        set_slider(&mut visual, "Thumb wheel sensitivity", 75);
+        set_slider(&mut visual, HORIZONTAL, 75);
+        assert_slider_value(&mut visual, HORIZONTAL, 75);
         assert_main_wheel(&mut visual, Some(GAME), false, 14);
         visual.update(|_, cx| {
             let state = AppState::try_read(cx).unwrap();
@@ -400,16 +418,34 @@ mod tests {
 
         add_recent_app(&mut visual, "scroll-profile:catalog-app:com.apple.Safari");
         assert_main_wheel(&mut visual, Some(SAFARI), true, 18);
+        assert_slider_value(&mut visual, HORIZONTAL, 36);
+        // As the main window selects another mouse, General follows its fallback.
+        visual.update(|_, cx| {
+            AppState::apply(cx, |state| {
+                let other = state
+                    .devices()
+                    .iter()
+                    .position(|record| record.config_key != KNOWN_MOUSE_KEY)
+                    .unwrap();
+                state.select_device(other)
+            });
+        });
+        assert_slider_value(&mut visual, HORIZONTAL, 14);
         visual.update(|_, cx| {
             let state = AppState::try_read(cx).unwrap();
             assert!(!state.editing_smooth_scroll_overridden());
             assert!(!state.editing_vertical_scroll_sensitivity_overridden());
-            assert_eq!(state.app_settings().thumbwheel_sensitivity.into_inner(), 75);
+            assert!(!state.editing_thumbwheel_sensitivity_overridden());
+            assert_eq!(
+                state.app_settings().thumbwheel_sensitivity,
+                ThumbwheelSensitivity::DEFAULT
+            );
         });
         click_control(&mut visual, "scroll-profile:default");
         assert_main_wheel(&mut visual, None, true, 18);
         click_control(&mut visual, "scroll-profile:app:com.netease.nshm");
         assert_main_wheel(&mut visual, Some(GAME), false, 14);
+        assert_slider_value(&mut visual, HORIZONTAL, 75);
         visual.update(|window, _| window.remove_window());
     }
 
@@ -421,7 +457,8 @@ mod tests {
             gpui_kit::init(cx);
             theme::register_builtin_themes(cx);
         });
-        let mut visual = open_scroll_settings(cx, Config::ephemeral(), false);
+        let mut visual = open_scroll_settings(cx, Config::ephemeral(), false, &[]);
+        visual.simulate_resize(size(px(920.), px(1000.)));
         add_recent_app(&mut visual, "scroll-profile:catalog-app:com.netease.nshm");
         assert_main_wheel(&mut visual, Some(GAME), false, 14);
         click_control(&mut visual, "vertical-scroll-profile-inheritance");
@@ -431,9 +468,11 @@ mod tests {
             assert!(!state.editing_smooth_scroll_overridden());
         });
         click_control(&mut visual, "smooth-scroll-profile-inheritance");
+        click_control(&mut visual, "thumbwheel-profile-inheritance");
         click_control(&mut visual, "scroll-profile:default");
         click_control(&mut visual, "smooth-scroll-profile-setting-control");
         set_slider(&mut visual, "Vertical scroll sensitivity", 18);
+        set_slider(&mut visual, HORIZONTAL, 32);
         assert_main_wheel(&mut visual, None, true, 18);
 
         click_control(&mut visual, "scroll-profile:app:com.netease.nshm");
@@ -442,6 +481,9 @@ mod tests {
         assert_main_wheel(&mut visual, Some(GAME), true, 14);
         click_control(&mut visual, "vertical-scroll-profile-inheritance");
         assert_main_wheel(&mut visual, Some(GAME), true, 18);
+        assert_slider_value(&mut visual, HORIZONTAL, 14);
+        click_control(&mut visual, "thumbwheel-profile-inheritance");
+        assert_slider_value(&mut visual, HORIZONTAL, 32);
         visual.update(|window, cx| {
             let state = AppState::try_read(cx).unwrap();
             assert!(!state.editing_vertical_scroll_sensitivity_overridden());
@@ -525,9 +567,61 @@ mod tests {
     }
 
     #[gpui::test]
-    fn main_wheel_search_shows_the_profile_editor_or_the_global_thumb_slider(
-        cx: &mut TestAppContext,
-    ) {
+    fn horizontal_sensitivity_is_reachable_in_a_narrow_settings_window(cx: &mut TestAppContext) {
+        use gpui::{ScrollDelta, ScrollEvent};
+        use gpui_kit::test::TestQueryExt as _;
+        let _locale = LOCALE_LOCK.lock().unwrap();
+        rust_i18n::set_locale("en");
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            theme::register_builtin_themes(cx);
+        });
+        let mut visual = open_scroll_settings(cx, Config::ephemeral(), false, &[]);
+        visual.simulate_resize(size(px(640.), px(460.)));
+        visual.update(gpui_kit::test::TestWindowExt::render_frame);
+        add_recent_app(&mut visual, "scroll-profile:catalog-app:com.netease.nshm");
+        for _ in 0..8 {
+            let bounds = visual.update(|window, _| window.find_by_label(HORIZONTAL).bounds());
+            if bounds.top() >= px(40.) && bounds.bottom() <= px(440.) {
+                break;
+            }
+            visual.simulate_event(ScrollEvent {
+                position: point(px(470.), px(330.)),
+                delta: ScrollDelta::Pixels(point(px(0.), px(-85.))),
+                ..Default::default()
+            });
+            visual.update(gpui_kit::test::TestWindowExt::render_frame);
+        }
+        set_slider(&mut visual, HORIZONTAL, 38);
+        assert_slider_value(&mut visual, HORIZONTAL, 38);
+        visual.update(|_, cx| {
+            let state = AppState::try_read(cx).unwrap();
+            assert!(state.editing_thumbwheel_sensitivity_overridden());
+            assert!(!state.editing_smooth_scroll_overridden());
+            assert!(!state.editing_vertical_scroll_sensitivity_overridden());
+            assert_eq!(state.editing_thumbwheel_sensitivity().into_inner(), 38);
+            settings::open_at(settings::SettingsPage::WheelProfiles, cx);
+        });
+        visual.run_until_parked();
+        visual.update(gpui_kit::test::TestWindowExt::render_frame);
+        // The same General page was already mounted and vertically scrolled.
+        // The shortcut restores the top of the editor and retains the saved app.
+        click_control(&mut visual, "scroll-profile:default");
+        click_control(&mut visual, "scroll-profile:app:com.netease.nshm");
+        visual.update(|window, cx| {
+            assert_eq!(
+                AppState::try_read(cx)
+                    .unwrap()
+                    .editing_thumbwheel_sensitivity()
+                    .into_inner(),
+                38
+            );
+            window.remove_window();
+        });
+    }
+
+    #[gpui::test]
+    fn searching_for_either_wheel_or_profiles_finds_the_whole_editor(cx: &mut TestAppContext) {
         use gpui_kit::test::{TestQueryExt as _, TestWindowExt as _};
 
         let _locale = LOCALE_LOCK.lock().unwrap();
@@ -535,20 +629,28 @@ mod tests {
             gpui_kit::init(cx);
             theme::register_builtin_themes(cx);
         });
-        for (locale, global, vertical, profile) in [
-            ("en", "Global", "Vertical sensitivity", "Profile"),
-            ("zh-CN", "全局", "垂直灵敏度", "配置文件"),
+        for (locale, vertical, horizontal, thumb, profile) in [
+            (
+                "en",
+                "Vertical sensitivity",
+                "Horizontal scroll",
+                "Thumb wheel",
+                "Profile",
+            ),
+            ("zh-CN", "垂直灵敏度", "横向滚动", "拇指滚轮", "配置文件"),
         ] {
             rust_i18n::set_locale(locale);
-            let mut visual = open_scroll_settings(cx, Config::ephemeral(), false);
+            let mut visual = open_scroll_settings(cx, Config::ephemeral(), false, &[]);
             visual.update(|window, cx| {
                 window.within("settings-sidebar").click("input-state", cx);
             });
-            for (query, show_vertical, show_thumb, show_profile) in [
-                (global, false, true, false),
-                (vertical, true, false, true),
-                (profile, true, false, true),
-                ("Profile", true, false, true),
+            for (query, show_editor) in [
+                (vertical, true),
+                (horizontal, true),
+                (thumb, true),
+                (profile, true),
+                ("Profile", true),
+                ("no-such-wheel-search-term", false),
             ] {
                 visual.update(|window, cx| {
                     window.press(
@@ -567,12 +669,12 @@ mod tests {
                     };
                     assert_eq!(
                         shows_slider(&tr!("pointer.vertical_scroll_sensitivity")),
-                        show_vertical,
+                        show_editor,
                         "{locale}: {query}"
                     );
                     assert_eq!(
-                        shows_slider(&tr!("pointer.thumb_wheel_sensitivity")),
-                        show_thumb,
+                        shows_slider(&tr!("pointer.horizontal_scroll_sensitivity")),
+                        show_editor,
                         "{locale}: {query}"
                     );
                 });
@@ -580,7 +682,7 @@ mod tests {
                     visual
                         .debug_bounds("smooth-scroll-profile-setting-control")
                         .is_some(),
-                    show_profile,
+                    show_editor,
                     "{locale}: {query}"
                 );
             }

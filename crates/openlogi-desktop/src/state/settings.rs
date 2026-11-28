@@ -2,7 +2,7 @@
 
 use super::device_key::DeviceKey;
 use super::events::StateEvents;
-use super::{AppState, StateEvent};
+use super::{AppState, DeviceRecord, StateEvent};
 use crate::platform::app_icon::AppIconExt as _;
 use gpui_kit::component::ThemeMode;
 use openlogi_core::config::{
@@ -342,7 +342,22 @@ impl AppState {
             .vertical_scroll_sensitivity_for(self.editing_scroll_app())
     }
 
-    /// A named tab for every app with at least one main-wheel override.
+    /// Default edits the global preference. An app without a matching override
+    /// inherits the thumb-wheel sensitivity of the selected device.
+    #[must_use]
+    pub fn editing_thumbwheel_sensitivity(&self) -> ThumbwheelSensitivity {
+        let Some(app) = self.editing_scroll_app() else {
+            return self.app_settings().thumbwheel_sensitivity;
+        };
+        let device = self
+            .current_record()
+            .and_then(DeviceRecord::persistent_config_key);
+        self.config
+            .thumbwheel_profile_for(device, Some(app))
+            .sensitivity
+    }
+
+    /// A named tab for every app with at least one wheel override.
     pub fn scroll_profile_keys(&self) -> impl Iterator<Item = &str> {
         self.config.wheel_scroll_profile_keys()
     }
@@ -360,6 +375,16 @@ impl AppState {
         self.editing_scroll_app().is_some_and(|app| {
             self.app_settings()
                 .per_app_vertical_scroll_sensitivity
+                .contains_key(app)
+        })
+    }
+
+    /// Whether this exact app has saved its own thumb-wheel sensitivity.
+    #[must_use]
+    pub fn editing_thumbwheel_sensitivity_overridden(&self) -> bool {
+        self.editing_scroll_app().is_some_and(|app| {
+            self.app_settings()
+                .per_app_thumbwheel_sensitivity
                 .contains_key(app)
         })
     }
@@ -386,6 +411,20 @@ impl AppState {
         })
     }
 
+    /// Store the selected app's thumb-wheel sensitivity even when it matches
+    /// its fallback. The Default tab always writes the global preference.
+    pub fn commit_editing_thumbwheel_sensitivity(
+        &mut self,
+        sensitivity: ThumbwheelSensitivity,
+    ) -> StateEvents {
+        if self.editing_scroll_app.is_none() {
+            return self.commit_thumbwheel_sensitivity(sensitivity);
+        }
+        self.edit_scroll_override(|config, app| {
+            config.set_app_thumbwheel_sensitivity(app, sensitivity)
+        })
+    }
+
     /// Restore only the selected app's inherited smooth scrolling switch.
     pub fn reset_editing_smooth_scroll(&mut self) -> StateEvents {
         self.edit_scroll_override(Config::remove_app_smooth_scroll)
@@ -396,6 +435,11 @@ impl AppState {
         self.edit_scroll_override(Config::remove_app_vertical_scroll_sensitivity)
     }
 
+    /// Restore only the selected app's inherited thumb-wheel sensitivity.
+    pub fn reset_editing_thumbwheel_sensitivity(&mut self) -> StateEvents {
+        self.edit_scroll_override(Config::remove_app_thumbwheel_sensitivity)
+    }
+
     fn edit_scroll_override(
         &mut self,
         edit: impl FnOnce(&mut Config, &str) -> bool,
@@ -403,18 +447,18 @@ impl AppState {
         if let Some(app) = self.editing_scroll_app.as_deref()
             && self.config.edit(|config| edit(config, app))
         {
-            self.persist_and_reload("app main-wheel setting");
+            self.persist_and_reload("app wheel setting");
         }
         StateEvent::SettingsChanged.into()
     }
 
-    /// Remove both exact overrides in one save. A failed save keeps the existing
+    /// Remove all exact wheel overrides in one save. A failed save keeps the existing
     /// profile open; removing an unsaved draft simply selects Default.
     pub fn remove_scroll_profile(&mut self, app: &str) -> StateEvents {
         if self
             .config
             .edit(|config| config.remove_wheel_scroll_profile(app))
-            && !self.persist_and_reload("remove app main-wheel profile")
+            && !self.persist_and_reload("remove app wheel profile")
         {
             return StateEvent::SettingsChanged.into();
         }

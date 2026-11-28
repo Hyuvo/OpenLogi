@@ -354,8 +354,7 @@ pub(crate) fn assert_main_wheel(
     sensitivity: u8,
 ) {
     use crate::state::AppState;
-    use gpui::px;
-    use gpui_kit::test::{TestQueryExt as _, TestWindowExt as _};
+    use gpui_kit::test::TestWindowExt as _;
     visual.update(|window, cx| {
         window.render_frame(cx);
         let state = AppState::try_read(cx).unwrap();
@@ -369,13 +368,23 @@ pub(crate) fn assert_main_wheel(
             window.find("smooth-scroll-profile-toggle").checked(),
             Some(smoothing)
         );
-        let slider = window.find_by_label("Vertical scroll sensitivity");
+    });
+    assert_slider_value(visual, "Vertical scroll sensitivity", sensitivity);
+}
+
+pub(crate) fn assert_slider_value(visual: &mut gpui::VisualTestContext, label: &str, value: u8) {
+    use gpui::px;
+    use gpui_kit::test::{TestQueryExt as _, TestWindowExt as _};
+
+    visual.update(|window, cx| {
+        window.render_frame(cx);
+        let slider = window.find_by_label(label);
         let track = slider.bounds();
         let thumb = window
             .within(slider.path().last().unwrap().clone())
             .find(("slider-thumb", 0u32))
             .bounds();
-        let expected = track.left() + track.size.width * (f32::from(sensitivity - 1) / 99.);
+        let expected = track.left() + track.size.width * (f32::from(value - 1) / 99.);
         assert!(
             (thumb.center().x - expected).abs() <= px(1.),
             "slider must show the selected profile's value"
@@ -383,98 +392,102 @@ pub(crate) fn assert_main_wheel(
     });
 }
 
+/// The Pointer shortcut opens General's three wheel settings in a single
+/// Settings window and clears a previous page or search when used again.
 #[gpui::test]
-fn pointer_edits_app_wheel_profiles_inline_and_shares_general_settings(
-    cx: &mut gpui::TestAppContext,
-) {
+fn pointer_scrolling_opens_and_refocuses_general_wheel_profiles(cx: &mut gpui::TestAppContext) {
     use gpui::{Bounds, VisualTestContext, point, px, size};
-    use openlogi_core::config::{Config, ScrollResolution, VerticalScrollSensitivity};
+    use gpui_kit::test::{TestQueryExt as _, TestWindowExt as _};
+    use openlogi_core::config::{Config, ScrollResolution};
 
-    use crate::app::menu;
     use crate::services::i18n::LOCALE_LOCK;
-    use crate::state::AppState;
-    use crate::state::tests::{KNOWN_MOUSE_KEY, direct_inventory};
-    use crate::windows::WindowRegistry;
+    use crate::state::{
+        AppState,
+        tests::{KNOWN_MOUSE_KEY, direct_inventory},
+    };
+    use crate::windows::{WindowRegistry, settings};
 
-    const GAME: &str = "com.netease.nshm";
     let _locale = LOCALE_LOCK.lock().unwrap();
-    let mut test_app = cx.clone();
+    let test_app = cx.clone();
     let mut config = Config::ephemeral();
-    config.app_settings.smooth_scroll = true;
-    config.app_settings.vertical_scroll_sensitivity =
-        VerticalScrollSensitivity::try_new(18).unwrap();
     config.set_smooth_wheel(KNOWN_MOUSE_KEY, true);
-    config.set_invert_scroll(KNOWN_MOUSE_KEY, true);
     config.set_scroll_resolution(KNOWN_MOUSE_KEY, Some(ScrollResolution::High));
     let (view, main) = open_device_detail(cx, direct_inventory([0xa3, 0x93, 0xca, 0xe0]), config);
-    main.update(|_, cx| {
-        crate::ui::theme::register_builtin_themes(cx);
-        menu::install(cx);
-        AppState::apply(cx, |state| {
-            state.set_foreground(openlogi_ipc::ForegroundApps {
-                current: None,
-                recent: vec![openlogi_core::app::ForegroundApp {
-                    id: GAME.into(),
-                    display_name: "逆水寒".into(),
-                }],
-            })
-        });
-    });
+    main.update(|_, cx| crate::ui::theme::register_builtin_themes(cx));
     main.simulate_resize(size(px(720.), px(680.)));
     main.update(gpui_kit::test::TestWindowExt::render_frame);
     click_control(main, "detail-navigation-Pointer");
-    assert_main_wheel(main, None, true, 18);
-    let viewport = Bounds::new(point(px(0.), px(0.)), size(px(720.), px(680.)));
-    let profile = main.debug_bounds("pointer-wheel-profile-section").unwrap();
-    let device_section = main.debug_bounds("pointer-device-settings").unwrap();
-    assert!(profile.left() >= viewport.left() && profile.right() <= viewport.right());
     assert!(
-        device_section.top() >= profile.bottom(),
-        "{device_section:?}, {profile:?}"
-    );
-    click_control(main, "scroll-profile:add-app-profile");
-    main.update(gpui_kit::test::TestWindowExt::render_frame);
-    let game = main
-        .debug_bounds("scroll-profile:catalog-app:com.netease.nshm")
-        .unwrap();
-    assert!(
-        viewport.contains(&game.origin) && viewport.contains(&game.bottom_right()),
-        "{game:?}"
-    );
-    click_control(main, "scroll-profile:catalog-app:com.netease.nshm");
-    assert!(
-        main.debug_bounds("scroll-profile:catalog-app:com.netease.nshm")
+        main.debug_bounds("scroll-profile:add-app-profile")
             .is_none()
     );
-    click_control(main, "smooth-scroll-profile-setting-control");
-    set_slider(main, "Vertical scroll sensitivity", 14);
-    assert_main_wheel(main, Some(GAME), false, 14);
-    click_control(main, "scroll-profile:default");
-    assert_main_wheel(main, None, true, 18);
-    click_control(main, "scroll-profile:app:com.netease.nshm");
-    assert_main_wheel(main, Some(GAME), false, 14);
-    let main_window = main.update(|window, cx| {
-        let state = AppState::try_read(cx).unwrap();
-        assert!(state.current_smooth_wheel());
-        assert!(state.current_invert_scroll());
-        assert_eq!(
-            state.current_scroll_resolution(),
-            Some(ScrollResolution::High)
+    let link = "pointer-edit-app-wheel-profiles";
+    reveal_pointer_control(main, link);
+    // From a fresh window and from a pre-existing filtered About page.
+    for existing in [false, true] {
+        let original = existing.then(|| {
+            let handle = main.update(|_, cx| {
+                settings::open_at(settings::SettingsPage::About, cx);
+                cx.global::<WindowRegistry>().settings.unwrap()
+            });
+            let mut settings = VisualTestContext::from_window(handle.into(), &test_app);
+            settings.update(|window, cx| {
+                window.render_frame(cx);
+                window.within("settings-sidebar").click("input-state", cx);
+                window.input("unmatched setting", cx);
+            });
+            assert!(
+                settings
+                    .debug_bounds("scroll-profile:add-app-profile")
+                    .is_none()
+            );
+            handle
+        });
+        click_control(main, link);
+        main.run_until_parked();
+        let handle = main.update(|_, cx| {
+            assert_eq!(cx.windows().len(), 2);
+            let state = AppState::try_read(cx).unwrap();
+            assert!(state.current_smooth_wheel());
+            assert_eq!(
+                state.current_scroll_resolution(),
+                Some(ScrollResolution::High)
+            );
+            assert_eq!(view.read(cx).active_tab, DetailTab::Pointer);
+            cx.global::<WindowRegistry>().settings.unwrap()
+        });
+        if let Some(original) = original {
+            assert_eq!(original, handle, "refocus the same Settings window");
+        }
+        let mut general = VisualTestContext::from_window(handle.into(), &test_app);
+        general.update(gpui_kit::test::TestWindowExt::render_frame);
+        let add = general
+            .debug_bounds("scroll-profile:add-app-profile")
+            .unwrap();
+        general.update(|window, _| {
+            let viewport = Bounds::new(point(px(0.), px(0.)), window.viewport_size());
+            assert!(
+                viewport.contains(&add.center()),
+                "the Add app control must be in view"
+            );
+            for label in [
+                tr!("pointer.vertical_scroll_sensitivity"),
+                tr!("pointer.horizontal_scroll_sensitivity"),
+            ] {
+                assert_eq!(
+                    window.find_by_label(label.as_ref()).role(),
+                    Some(gpui::Role::Slider)
+                );
+            }
+        });
+        assert!(
+            general
+                .debug_bounds("smooth-scroll-profile-setting-control")
+                .is_some()
         );
-        assert_eq!(view.read(cx).active_tab, DetailTab::Pointer);
-        assert_eq!(cx.windows(), vec![window.window_handle()]);
-        window.window_handle()
-    });
-
-    test_app.dispatch_action(main_window, menu::OpenSettings);
-    let settings_handle = main.update(|_, cx| cx.global::<WindowRegistry>().settings.unwrap());
-    let mut general = VisualTestContext::from_window(settings_handle.into(), &test_app);
-    assert_main_wheel(&mut general, Some(GAME), false, 14);
-    click_control(&mut general, "smooth-scroll-profile-inheritance");
-    assert_main_wheel(main, Some(GAME), true, 14);
-    click_control(&mut general, "vertical-scroll-profile-inheritance");
-    assert_main_wheel(&mut general, Some(GAME), true, 18);
-    assert_main_wheel(main, Some(GAME), true, 18);
+        general.update(|window, _| window.remove_window());
+        main.run_until_parked();
+    }
 }
 
 /// Each detail tab opens at its top. One call site builds every tab's

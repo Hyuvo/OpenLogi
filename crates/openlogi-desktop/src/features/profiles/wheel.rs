@@ -1,24 +1,21 @@
-//! App-wide main-wheel profiles shared by Settings and the Pointer panel.
+//! The General settings editor for application-specific wheel settings.
 
 use gpui::{
     App, AppContext as _, Context, Entity, InteractiveElement as _, IntoElement,
     ParentElement as _, Render, SharedString, Styled as _, Subscription, Window,
     prelude::FluentBuilder as _,
 };
-use gpui_kit::component::{
-    Selectable as _, button::ButtonVariants as _, h_flex, slider::SliderState, v_flex,
-};
-use openlogi_core::config::VerticalScrollSensitivity;
+use gpui_kit::component::{Selectable as _, button::ButtonVariants as _, h_flex, v_flex};
+use openlogi_core::config::{ThumbwheelSensitivity, VerticalScrollSensitivity};
 
 use super::{AppCatalogPicker, ProfileIconCache, scroll_profile_scope_bar};
-use crate::state::{AppState, StateEvent, StateEvents};
-use crate::ui::commit_slider::{CommitSlider, SliderRange};
+use crate::state::{AppState, DeviceKey, DeviceRecord, StateEvent, StateEvents};
+use crate::ui::commit_slider::{CommitSlider, SliderRange, SliderUnit};
 use crate::ui::components::{Toggle, control_button, toggle_row};
 use crate::ui::slider_row::sensitivity_row;
 use crate::ui::theme::{self, Typography as _};
 
-/// Each window owns a view and its transient controls; the selected profile and
-/// all persisted values belong to the shared AppState.
+/// The catalog and active drags belong to this view. AppState owns the values.
 pub(crate) struct WheelProfileEditor {
     icons: ProfileIconCache,
     catalog: Entity<AppCatalogPicker>,
@@ -30,24 +27,15 @@ impl WheelProfileEditor {
     pub(crate) fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let icons = ProfileIconCache::default();
         let catalog = cx.new(|cx| AppCatalogPicker::new(icons.clone(), window, cx));
-        Self::with_catalog(icons, catalog, cx)
-    }
-
-    pub(crate) fn with_catalog(
-        icons: ProfileIconCache,
-        catalog: Entity<AppCatalogPicker>,
-        cx: &mut Context<Self>,
-    ) -> Self {
         let catalog_obs = cx.observe(&catalog, |_, _, cx| cx.notify());
-        let state_obs = cx.subscribe(&AppState::global(cx), |_, _, event, cx| {
-            if matches!(
+        let state_obs = AppState::repaint_on(cx, |event| {
+            matches!(
                 event,
                 StateEvent::SettingsChanged
+                    | StateEvent::DeviceConfigChanged(_)
                     | StateEvent::ForegroundChanged
                     | StateEvent::LanguageChanged
-            ) {
-                cx.notify();
-            }
+            )
         });
         Self {
             icons,
@@ -60,7 +48,6 @@ impl WheelProfileEditor {
 
 impl Render for WheelProfileEditor {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let slider = profile_slider(window, cx);
         v_flex()
             .w_full()
             .min_w_0()
@@ -68,52 +55,44 @@ impl Render for WheelProfileEditor {
             .gap_3()
             .children(scroll_profile_scope_bar(&self.icons, &self.catalog, cx))
             .child(smooth_scrolling_row(cx))
-            .child(vertical_sensitivity_row(&slider, cx))
+            .child(Sensitivity::vertical().render(window, cx))
+            .child(Sensitivity::horizontal().render(window, cx))
     }
 }
 
-/// A new scope or an unmounted Pointer/Settings editor drops its previous drag
-/// subscription. Releasing in an old scope also checks selection before saving.
-fn profile_slider(window: &mut Window, cx: &mut App) -> Entity<SliderState> {
-    let state = AppState::try_read(cx);
-    let selected = state.and_then(AppState::editing_scroll_app);
-    let value = state.map_or(
-        VerticalScrollSensitivity::DEFAULT,
-        AppState::editing_vertical_scroll_sensitivity,
-    );
-    let key = selected.map_or_else(
-        || "main-wheel-default".to_owned(),
-        |app| format!("main-wheel-app:{app}"),
-    );
-    let selected = selected.map(str::to_owned);
-    let slider = window.use_keyed_state(key, cx, |_, cx| {
-        CommitSlider::new(
-            SliderRange::new(
-                VerticalScrollSensitivity::MIN,
-                VerticalScrollSensitivity::MAX,
-            ),
-            value,
-            cx,
-            move |_, sensitivity, cx| {
-                apply_to_profile(selected.as_deref(), cx, |state| {
-                    state.commit_editing_vertical_scroll_sensitivity(sensitivity)
-                });
-            },
-        )
-    });
-    slider.update(cx, |slider, cx| {
-        slider.sync(value, window, cx);
-        slider.slider().clone()
-    })
+/// Device selection matters while previewing an app's inherited thumb-wheel
+/// value. Default always represents the global value, even with a mouse selected.
+#[derive(Debug, PartialEq, Eq)]
+struct EditingScope {
+    app: Option<String>,
+    device: Option<DeviceKey>,
+}
+
+impl EditingScope {
+    fn current(cx: &App) -> Self {
+        let state = AppState::try_read(cx);
+        let app = state
+            .and_then(AppState::editing_scroll_app)
+            .map(str::to_owned);
+        let device = app
+            .as_ref()
+            .and_then(|_| state.and_then(AppState::current_record))
+            .map(DeviceRecord::device_key);
+        Self { app, device }
+    }
+
+    fn apply(&self, cx: &mut App, edit: impl FnOnce(&mut AppState) -> StateEvents) {
+        if *self == Self::current(cx) {
+            AppState::apply(cx, edit);
+        }
+    }
 }
 
 fn smooth_scrolling_row(cx: &App) -> gpui::Div {
     let pal = theme::palette(cx);
     let state = AppState::try_read(cx);
     let app = state.filter(|state| state.editing_scroll_app().is_some());
-    let selected = state
-        .and_then(AppState::editing_scroll_app)
-        .map(str::to_owned);
+    let scope = EditingScope::current(cx);
     let overridden = app.is_some_and(AppState::editing_smooth_scroll_overridden);
     let title = tr!("pointer.smooth_scrolling");
     v_flex()
@@ -130,9 +109,7 @@ fn smooth_scrolling_row(cx: &App) -> gpui::Div {
             Toggle::new("smooth-scroll-profile-toggle")
                 .selected(state.is_some_and(AppState::editing_smooth_scroll))
                 .on_change(move |enabled, _, cx| {
-                    apply_to_profile(selected.as_deref(), cx, |state| {
-                        state.commit_editing_smooth_scroll(*enabled)
-                    });
+                    scope.apply(cx, |state| state.commit_editing_smooth_scroll(*enabled));
                 }),
         ))
         .when(app.is_some(), |row| {
@@ -154,48 +131,114 @@ fn smooth_scrolling_row(cx: &App) -> gpui::Div {
             gpui::div()
                 .text_caption()
                 .text_color(pal.text_muted)
-                .child(tr!("pointer.smooth_scrolling_hardware_description")),
+                .child(tr!("pointer.smooth_wheel_description")),
         )
 }
 
-fn vertical_sensitivity_row(slider: &Entity<SliderState>, cx: &App) -> gpui::Div {
-    let pal = theme::palette(cx);
-    let app = AppState::try_read(cx).filter(|state| state.editing_scroll_app().is_some());
-    let title = tr!("pointer.vertical_scroll_sensitivity");
-    v_flex()
-        .gap_1()
-        .child(sensitivity_row(
-            title.clone(),
-            tr!("pointer.vertical_scroll_sensitivity_description"),
-            slider,
-            VerticalScrollSensitivity::MAX,
-            (VerticalScrollSensitivity::DEFAULT, "1×".into()),
-            cx,
-        ))
-        .when_some(app, |row, state| {
-            let overridden = state.editing_vertical_scroll_sensitivity_overridden();
-            row.child(
-                gpui::div()
-                    .text_caption()
-                    .text_color(pal.text_muted)
-                    .child(inheritance_description(overridden)),
-            )
-            .child(inheritance_action(
-                "vertical-scroll-profile-inheritance",
-                &title,
-                overridden,
+/// Both sensitivity sliders commit on release, pin the displayed value and can
+/// independently return to their inherited value. Their units and fallback
+/// rules remain distinct.
+struct Sensitivity<T> {
+    title: SharedString,
+    description: SharedString,
+    inheritance_id: &'static str,
+    min: T,
+    max: T,
+    baseline: T,
+    value: fn(&AppState) -> T,
+    overridden: fn(&AppState) -> bool,
+    commit: fn(&mut AppState, T) -> StateEvents,
+    reset: fn(&mut AppState) -> StateEvents,
+}
+
+impl Sensitivity<VerticalScrollSensitivity> {
+    fn vertical() -> Self {
+        Self {
+            title: tr!("pointer.vertical_scroll_sensitivity"),
+            description: tr!("pointer.vertical_scroll_sensitivity_description"),
+            inheritance_id: "vertical-scroll-profile-inheritance",
+            min: VerticalScrollSensitivity::MIN,
+            max: VerticalScrollSensitivity::MAX,
+            baseline: VerticalScrollSensitivity::DEFAULT,
+            value: AppState::editing_vertical_scroll_sensitivity,
+            overridden: AppState::editing_vertical_scroll_sensitivity_overridden,
+            commit: AppState::commit_editing_vertical_scroll_sensitivity,
+            reset: AppState::reset_editing_vertical_scroll_sensitivity,
+        }
+    }
+}
+
+impl Sensitivity<ThumbwheelSensitivity> {
+    fn horizontal() -> Self {
+        Self {
+            title: tr!("pointer.horizontal_scroll_sensitivity"),
+            description: tr!("pointer.horizontal_scroll_sensitivity_description"),
+            inheritance_id: "thumbwheel-profile-inheritance",
+            min: ThumbwheelSensitivity::MIN,
+            max: ThumbwheelSensitivity::MAX,
+            baseline: ThumbwheelSensitivity::DEFAULT,
+            value: AppState::editing_thumbwheel_sensitivity,
+            overridden: AppState::editing_thumbwheel_sensitivity_overridden,
+            commit: AppState::commit_editing_thumbwheel_sensitivity,
+            reset: AppState::reset_editing_thumbwheel_sensitivity,
+        }
+    }
+}
+
+impl<T: SliderUnit + std::fmt::Display> Sensitivity<T> {
+    fn render(self, window: &mut Window, cx: &mut App) -> gpui::Div {
+        let state = AppState::try_read(cx);
+        let value = state.map_or(self.baseline, self.value);
+        let overridden = state
+            .filter(|state| state.editing_scroll_app().is_some())
+            .map(self.overridden);
+        let scope = EditingScope::current(cx);
+        let key = format!("{}:{scope:?}", self.inheritance_id);
+        let slider = window.use_keyed_state(key, cx, |_, cx| {
+            CommitSlider::new(
+                SliderRange::new(self.min, self.max),
+                value,
                 cx,
-                move |state| {
-                    if overridden {
-                        state.reset_editing_vertical_scroll_sensitivity()
-                    } else {
-                        state.commit_editing_vertical_scroll_sensitivity(
-                            state.editing_vertical_scroll_sensitivity(),
-                        )
-                    }
-                },
+                move |_, value, cx| scope.apply(cx, |state| (self.commit)(state, value)),
+            )
+        });
+        let slider = slider.update(cx, |slider, cx| {
+            slider.sync(value, window, cx);
+            slider.slider().clone()
+        });
+        let pal = theme::palette(cx);
+        v_flex()
+            .gap_1()
+            .child(sensitivity_row(
+                self.title.clone(),
+                self.description,
+                &slider,
+                self.max,
+                (self.baseline, "1×".into()),
+                cx,
             ))
-        })
+            .when_some(overridden, |row, overridden| {
+                row.child(
+                    gpui::div()
+                        .text_caption()
+                        .text_color(pal.text_muted)
+                        .child(inheritance_description(overridden)),
+                )
+                .child(inheritance_action(
+                    self.inheritance_id,
+                    &self.title,
+                    overridden,
+                    cx,
+                    move |state| {
+                        if overridden {
+                            (self.reset)(state)
+                        } else {
+                            (self.commit)(state, (self.value)(state))
+                        }
+                    },
+                ))
+            })
+    }
 }
 
 fn inheritance_description(overridden: bool) -> SharedString {
@@ -213,9 +256,7 @@ fn inheritance_action(
     cx: &App,
     apply: impl Fn(&mut AppState) -> StateEvents + 'static,
 ) -> gpui::Div {
-    let selected = AppState::try_read(cx)
-        .and_then(AppState::editing_scroll_app)
-        .map(str::to_owned);
+    let scope = EditingScope::current(cx);
     let label = if overridden {
         tr!("profiles.restore_inherited_setting")
     } else {
@@ -227,19 +268,8 @@ fn inheritance_action(
             .accessibility_label(format!("{setting} — {label}"))
             .label(label)
             .debug_selector(move || id.into())
-            .on_click(move |_, _, cx| apply_to_profile(selected.as_deref(), cx, &apply)),
+            .on_click(move |_, _, cx| scope.apply(cx, &apply)),
     )
-}
-
-/// The other window can select a different app before this control releases.
-fn apply_to_profile(
-    app: Option<&str>,
-    cx: &mut App,
-    edit: impl FnOnce(&mut AppState) -> StateEvents,
-) {
-    if AppState::try_read(cx).is_some_and(|state| state.editing_scroll_app() == app) {
-        AppState::apply(cx, edit);
-    }
 }
 
 #[cfg(test)]

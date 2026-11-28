@@ -20,10 +20,14 @@ mod glide;
 mod reverse_lock;
 mod worker;
 
+pub(crate) use worker::WheelProfileEpoch;
 pub use worker::{ScrollInputHandle, ScrollPreferences, ScrollRuntime, ScrollSettings};
 
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
+use std::hash::{Hash, Hasher};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::{self, ThreadId};
 use std::time::{Duration, Instant};
 
@@ -249,20 +253,20 @@ impl ScrollFrame {
 /// the thumb wheel's motion. Cancelling a session cancels both.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 enum ScrollSource {
-    OsHook(ThreadId, HookWheel),
+    OsHook(ThreadId, SoftwareWheel),
     Hidpp(HidppSessionId, HidppWheel),
 }
 
-/// The software wheel policy and motion lifecycle one OS event belongs to.
+/// Software scrolling axes whose sensitivity edits can expire independently.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-enum HookWheel {
+enum SoftwareWheel {
     Primary,
     Horizontal,
 }
 
-impl HookWheel {
+impl SoftwareWheel {
     /// Keep a mixed-axis event intact under the primary-wheel policy when it
-    /// carries vertical distance; a horizontal-only event keeps legacy policy.
+    /// carries vertical distance; only that axis has a vertical multiplier.
     fn for_impulse(impulse: WheelDelta) -> Self {
         if impulse.y == 0.0 {
             Self::Horizontal
@@ -272,18 +276,60 @@ impl HookWheel {
     }
 }
 
+/// One capture session's current thumb-wheel dispatch configuration. Retiring
+/// it makes queued input ineligible even if the bounded command queue is full.
+/// Identity keeps a delayed cancellation from ending its replacement's motion.
+#[derive(Clone, Debug, Default)]
+struct ThumbDispatch(Arc<AtomicBool>);
+
+impl ThumbDispatch {
+    fn retire(&self) {
+        self.0.store(true, Ordering::Release);
+    }
+
+    fn retired(&self) -> bool {
+        self.0.load(Ordering::Acquire)
+    }
+}
+
+impl PartialEq for ThumbDispatch {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl Eq for ThumbDispatch {}
+
+impl Hash for ThumbDispatch {
+    fn hash<H: Hasher>(&self, hasher: &mut H) {
+        Arc::as_ptr(&self.0).hash(hasher);
+    }
+}
+
 /// Which wheel of a HID++ capture session a motion belongs to.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 enum HidppWheel {
     /// The main wheel, diverted by its Smooth wheel switch.
     Main,
     /// The horizontal thumb wheel.
-    Thumb,
+    Thumb(ThumbDispatch),
+    /// The main wheel under a wheel-hold button's horizontal-scroll binding.
+    Held,
 }
 
 impl ScrollSource {
-    fn current_hook(wheel: HookWheel) -> Self {
+    fn current_hook(wheel: SoftwareWheel) -> Self {
         Self::OsHook(thread::current().id(), wheel)
+    }
+
+    /// Wheel governed by the General scrolling profile. A wheel-hold binding
+    /// and the device-level Smooth Wheel keep their independent settings.
+    fn software_wheel(&self) -> Option<SoftwareWheel> {
+        match self {
+            Self::OsHook(_, wheel) => Some(*wheel),
+            Self::Hidpp(_, HidppWheel::Thumb(_)) => Some(SoftwareWheel::Horizontal),
+            Self::Hidpp(_, HidppWheel::Main | HidppWheel::Held) => None,
+        }
     }
 
     /// Whether this is one of `session`'s wheels.
@@ -485,21 +531,24 @@ impl OutputStream {
     }
 }
 
-/// App-specific primary-wheel easing is phaseless and can overlap with the
-/// global policy's phased thumb gesture. Each owns its terminal frame.
+/// A profile can enable easing while a legacy source needs a swipe, or vice
+/// versa. Neither stream can lend its opening frame's kind to the other.
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum EasedStream {
-    PrimaryHook,
-    Shared,
+enum WheelStream {
+    Profile,
+    Legacy,
+    /// All phased gestures share one lifecycle at the current app destination.
+    DestinationSwipe,
 }
 
-impl EasedStream {
-    fn for_source(source: &ScrollSource) -> Self {
-        match source {
-            ScrollSource::OsHook(_, HookWheel::Primary) => Self::PrimaryHook,
-            ScrollSource::OsHook(_, HookWheel::Horizontal) | ScrollSource::Hidpp(..) => {
-                Self::Shared
-            }
+impl WheelStream {
+    const ALL: [Self; 3] = [Self::Profile, Self::Legacy, Self::DestinationSwipe];
+
+    fn for_easing(source: &ScrollSource) -> Self {
+        if source.software_wheel().is_some() {
+            Self::Profile
+        } else {
+            Self::Legacy
         }
     }
 }
@@ -512,9 +561,10 @@ struct ScrollEngine {
     /// Sources inside an unsmoothed phased gesture, each with the instant its
     /// idle window closes. Disjoint from `active`: smoothing on or off decides
     /// which map a source can enter, and a preference change cancels both.
-    phased: HashMap<ScrollSource, Instant>,
-    primary_hook_output: OutputStream,
-    shared_output: OutputStream,
+    phased: HashMap<ScrollSource, (Instant, WheelStream)>,
+    profile_output: OutputStream,
+    legacy_output: OutputStream,
+    destination_swipe: OutputStream,
     /// Smoothed main wheels under momentum scrolling, each with its device's
     /// settings, its free-spin detector and, while it glides, its glide.
     wheels: HashMap<ScrollSource, WheelState>,
@@ -965,22 +1015,23 @@ impl ScrollEngine {
     /// Drop a diverted main wheel's eased motion when a glide or finger stop
     /// takes over.
     fn drop_motion(&mut self, source: &ScrollSource, emit: &mut impl FnMut(ScrollFrame)) {
-        if self.active.remove(source).is_some() && self.stream_idle(EasedStream::Shared) {
-            self.shared_output.cancel(emit);
+        if self.active.remove(source).is_some() && self.stream_idle(WheelStream::Legacy) {
+            self.legacy_output.cancel(emit);
         }
     }
 
-    fn stream_idle(&self, stream: EasedStream) -> bool {
-        (stream == EasedStream::PrimaryHook || self.phased.is_empty())
+    fn stream_idle(&self, stream: WheelStream) -> bool {
+        self.phased.values().all(|(_, owner)| *owner != stream)
             && self.active.keys().all(|source| {
-                EasedStream::for_source(source) != stream || self.pixels_for(source).is_some()
+                WheelStream::for_easing(source) != stream || self.pixels_for(source).is_some()
             })
     }
 
-    fn output(&mut self, stream: EasedStream) -> &mut OutputStream {
+    fn output(&mut self, stream: WheelStream) -> &mut OutputStream {
         match stream {
-            EasedStream::PrimaryHook => &mut self.primary_hook_output,
-            EasedStream::Shared => &mut self.shared_output,
+            WheelStream::Profile => &mut self.profile_output,
+            WheelStream::Legacy => &mut self.legacy_output,
+            WheelStream::DestinationSwipe => &mut self.destination_swipe,
         }
     }
 
@@ -1063,7 +1114,7 @@ impl ScrollEngine {
         at: Instant,
         emit: &mut impl FnMut(ScrollFrame),
     ) {
-        let stream = EasedStream::for_source(&source);
+        let stream = WheelStream::for_easing(&source);
         let pixels = self.pixels_for(&source);
         // Momentum scrolling's wheel steps crisply; every other wheel eases.
         let easing = if pixels.is_some() {
@@ -1101,16 +1152,17 @@ impl ScrollEngine {
 
     /// Emit one tick immediately inside a phased gesture and push back the
     /// idle deadline that ends it. The first tick of a gesture is `Began`.
-    fn phased_impulse(
+    fn phased_impulse_on(
         &mut self,
         source: ScrollSource,
         impulse: WheelDelta,
         at: Instant,
+        stream: WheelStream,
         emit: &mut impl FnMut(ScrollFrame),
     ) {
         self.end_idle_phased(at, emit);
-        self.shared_output.progress(impulse, true, emit);
-        self.phased.insert(source, at + PHASED_IDLE);
+        self.output(stream).progress(impulse, true, emit);
+        self.phased.insert(source, (at + PHASED_IDLE, stream));
     }
 
     fn advance_due(&mut self, at: Instant, emit: &mut impl FnMut(ScrollFrame)) {
@@ -1138,7 +1190,7 @@ impl ScrollEngine {
             if update.is_finished() {
                 self.active.remove(&source);
             }
-            let stream = EasedStream::for_source(&source);
+            let stream = WheelStream::for_easing(&source);
             let pixels = self.pixels_for(&source);
             self.emit_update(update, stream, pixels, emit);
         }
@@ -1148,9 +1200,30 @@ impl ScrollEngine {
     /// deadline. Sources still inside their window keep the gesture open.
     fn end_idle_phased(&mut self, at: Instant, emit: &mut impl FnMut(ScrollFrame)) {
         let before = self.phased.len();
-        self.phased.retain(|_, deadline| *deadline > at);
-        if self.phased.len() != before && self.stream_idle(EasedStream::Shared) {
-            self.shared_output.finish(WheelDelta::ZERO, true, emit);
+        self.phased.retain(|_, (deadline, _)| *deadline > at);
+        if self.phased.len() != before {
+            for stream in WheelStream::ALL {
+                if self.stream_idle(stream) {
+                    self.output(stream).finish(WheelDelta::ZERO, true, emit);
+                }
+            }
+        }
+    }
+
+    /// Withdraw an unfinished swipe before the next destination receives a
+    /// Began. Cancelling avoids committing a partial browser navigation.
+    fn cancel_destination_swipe(
+        &mut self,
+        stream: WheelStream,
+        emit: &mut impl FnMut(ScrollFrame),
+    ) {
+        self.phased.retain(|_, (_, owner)| *owner != stream);
+        // A legacy main wheel can finish first and leave a phaseless
+        // stream open solely on the thumb's idle deadline.
+        if self.stream_idle(stream)
+            || matches!(self.output(stream), OutputStream::Active { phased: true })
+        {
+            self.output(stream).cancel(emit);
         }
     }
 
@@ -1165,7 +1238,10 @@ impl ScrollEngine {
                     .filter_map(|state| state.glide.next_tick()),
             )
             .min();
-        frame.into_iter().chain(self.phased.values().copied()).min()
+        frame
+            .into_iter()
+            .chain(self.phased.values().map(|(deadline, _)| *deadline))
+            .min()
     }
 
     fn cancel_source(&mut self, source: &ScrollSource, emit: &mut impl FnMut(ScrollFrame)) {
@@ -1188,7 +1264,7 @@ impl ScrollEngine {
         self.phased.retain(|source, _| !cancelled(source));
         let removed = (self.active.len(), self.phased.len()) != before;
         if removed {
-            for stream in [EasedStream::PrimaryHook, EasedStream::Shared] {
+            for stream in WheelStream::ALL {
                 if self.stream_idle(stream) {
                     self.output(stream).cancel(emit);
                 }
@@ -1200,14 +1276,15 @@ impl ScrollEngine {
         self.wheels.clear();
         self.active.clear();
         self.phased.clear();
-        self.primary_hook_output.cancel(emit);
-        self.shared_output.cancel(emit);
+        self.profile_output.cancel(emit);
+        self.legacy_output.cancel(emit);
+        self.destination_swipe.cancel(emit);
     }
 
     fn emit_update(
         &mut self,
         update: MotionUpdate,
-        stream: EasedStream,
+        stream: WheelStream,
         pixels: Option<f64>,
         emit: &mut impl FnMut(ScrollFrame),
     ) {

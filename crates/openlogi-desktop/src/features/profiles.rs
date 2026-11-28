@@ -64,7 +64,7 @@ impl ProfileCoverage {
     }
 
     /// An inherited alias or executable profile can coexist with more specific
-    /// main-wheel settings for just one application.
+    /// wheel settings for just one application.
     fn has_exact_profile(&self, app: &str) -> bool {
         self.profiles.contains_key(app)
     }
@@ -183,7 +183,7 @@ fn scroll_profile_scope_bar(
     ))
 }
 
-/// A main-wheel profile sample for the debug component gallery, independent
+/// A wheel profile sample for the debug component gallery, independent
 /// of application configuration and device state.
 #[cfg(debug_assertions)]
 pub(crate) fn wheel_profile_scope_preview(

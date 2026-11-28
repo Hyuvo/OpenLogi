@@ -226,11 +226,24 @@ pub struct AppSettings {
     /// message there.
     #[serde(default)]
     pub smooth_scroll: bool,
+    /// Per-application software smoothing for the ordinary main wheel.
+    /// Missing applications inherit [`Self::smooth_scroll`], preserving
+    /// existing configurations. Keys match button profiles (exact identifier,
+    /// `exe:<filename>`, or `app:<alias>`); consumers use
+    /// [`Config::smooth_scroll_for`](super::Config::smooth_scroll_for).
+    /// Does not change HID++ Smooth wheel or thumb-wheel behavior.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub per_app_smooth_scroll: BTreeMap<String, bool>,
     /// Distance multiplier for traditional vertical mouse-wheel input.
     /// [`VerticalScrollSensitivity::DEFAULT`] means 1×; trackpad and other
     /// continuous pixel input is never scaled.
     #[serde(default)]
     pub vertical_scroll_sensitivity: VerticalScrollSensitivity,
+    /// Per-app vertical sensitivity for discrete OS main-wheel input. Missing
+    /// values inherit [`Self::vertical_scroll_sensitivity`]. An explicit 1×
+    /// overrides global scaling even when app smoothing is disabled.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub per_app_vertical_scroll_sensitivity: BTreeMap<String, VerticalScrollSensitivity>,
     /// Momentum scrolling for a smoothed main wheel: the default for every
     /// mouse, which a device's
     /// [`DeviceConfig::momentum_scrolling`](crate::config::DeviceConfig::momentum_scrolling)
@@ -506,7 +519,9 @@ impl Default for AppSettings {
             show_in_menu_bar: true,
             capture_mouse_events: true,
             smooth_scroll: false,
+            per_app_smooth_scroll: BTreeMap::new(),
             vertical_scroll_sensitivity: VerticalScrollSensitivity::DEFAULT,
+            per_app_vertical_scroll_sensitivity: BTreeMap::new(),
             momentum_scrolling: MomentumScrolling::default(),
             auto_download_assets: true,
             asset_source: AssetSourcePreference::Automatic,

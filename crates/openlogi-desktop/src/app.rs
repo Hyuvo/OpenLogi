@@ -28,7 +28,7 @@ use crate::features::mouse::view::MouseModelView;
 use crate::features::pointer::dpi::DpiPanel;
 use crate::features::pointer::momentum::{MomentumPanel, MomentumScope};
 use crate::features::pointer::smartshift::SmartShiftPanel;
-use crate::features::profiles::{AppCatalogPicker, ProfileIconCache};
+use crate::features::profiles::{AppCatalogPicker, ProfileIconCache, WheelProfileEditor};
 use crate::services::assets::user_cache_root;
 use crate::state::{AgentLink, AppState, DeviceRecord, StateEvent, StateEvents};
 use crate::ui::theme::{self, ContentWidth, Typography as _};
@@ -203,8 +203,8 @@ impl DetailTab {
             .unwrap_or(Self::Device)
     }
 
-    /// Whether this tab, on `state`'s selected device, edits per-application
-    /// profiles.
+    /// Whether this tab edits per-app bindings for the selected device. The
+    /// Pointer tab's app-wide wheel settings use their own profile selection.
     fn edits_app_profiles(self, state: &AppState) -> bool {
         match self {
             Self::Buttons | Self::ActionsRing => true,
@@ -245,6 +245,7 @@ pub struct AppView {
     dpi_panel: Entity<DpiPanel>,
     smartshift_panel: Entity<SmartShiftPanel>,
     momentum_panel: Entity<MomentumPanel>,
+    wheel_profile_editor: Entity<WheelProfileEditor>,
     lighting_panel: Entity<LightingPanel>,
     camera_preview: Entity<CameraPreview>,
     camera_controls: Entity<CameraControlsPanel>,
@@ -337,6 +338,9 @@ impl AppView {
         let audio_panel = cx.new(AudioPanel::new);
         let profile_icons = ProfileIconCache::default();
         let app_catalog = cx.new(|cx| AppCatalogPicker::new(profile_icons.clone(), window, cx));
+        let wheel_profile_editor = cx.new(|cx| {
+            WheelProfileEditor::with_catalog(profile_icons.clone(), app_catalog.clone(), cx)
+        });
         let app_catalog_obs = cx.observe(&app_catalog, |_, _, cx| cx.notify());
         let state_obs = cx.subscribe(&state, |view, _, event: &StateEvent, cx| {
             if view.repaints_for(event, cx) {
@@ -354,6 +358,7 @@ impl AppView {
             dpi_panel,
             smartshift_panel,
             momentum_panel,
+            wheel_profile_editor,
             lighting_panel,
             camera_preview,
             camera_controls,
@@ -751,6 +756,7 @@ impl AppView {
                         dpi_panel: &self.dpi_panel,
                         smartshift_panel: &self.smartshift_panel,
                         momentum_panel: &self.momentum_panel,
+                        wheel_profile_editor: &self.wheel_profile_editor,
                         lighting_panel: &self.lighting_panel,
                         camera_preview: &self.camera_preview,
                         camera_controls: &self.camera_controls,
@@ -800,4 +806,4 @@ impl AppView {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

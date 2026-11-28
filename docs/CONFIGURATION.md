@@ -54,10 +54,13 @@ v10 adds the per-device `disabled_keys` policy. Older readers reject a v10
 header before parsing its fields. A v9 file without the policy still loads.
 v11 adds the `[flow]` section. Older readers reject a v11 header before
 parsing its fields. A v10 file without the section loads with Flow disabled.
+v12 adds per-app software smooth scrolling. v13 adds per-app vertical scroll
+sensitivity. Older files retain their global values and any existing smoothing
+profiles. The next save writes the current schema.
 
 ## Shape
 
-`schema_version` is required and currently `11`. `selected_device` is an
+`schema_version` is required and currently `13`. `selected_device` is an
 optional physical device key.
 
 `[app_settings]` contains application-wide preferences:
@@ -66,14 +69,64 @@ optional physical device key.
 - `asset_source`: `automatic`, `openlogi`, `cloudflare`, or `fastly`
 - `language`, `appearance`, `device_view_mode` (`grid`, `list`, or `carousel`),
   optional theme names, and optional UI radius
-- `smooth_scroll` toggles finite animation for traditional mouse-wheel input. With it
-  off, a diverted horizontal thumb wheel still scrolls as a phased gesture (ended after
-  120 ms idle) so apps that reveal content on horizontal swipes, like Messages, react;
-  vertical wheel output stays a plain wheel. A mouse whose `smooth_wheel` is on
-  eases its main wheel either way
-- `vertical_scroll_sensitivity`, from `1` through `100` (`14` is 1×);
-  continuous trackpad input remains native
-- `thumbwheel_sensitivity`, from `1` through `100` (`14` is 1×)
+- `smooth_scroll` sets the default software smoothing for traditional wheel
+  input (default `false`). `vertical_scroll_sensitivity` sets the default
+  vertical wheel distance, from `1` through `100` (`14` is the original
+  distance, or 1×).
+- Edit **App wheel profiles** directly in **Settings → General** or on a
+  mouse’s **Pointer** tab. Both edit the same main-wheel defaults and per-app
+  overrides for all mice. The separate **Settings for this device** section on the Pointer
+  tab applies only to the selected mouse. Use the **Default** tab for the
+  global values. Select an app to change either setting or restore its
+  inherited value independently. For smoothing only in selected apps, leave
+  the Default switch off and turn it on in those profiles.
+- `[app_settings.per_app_smooth_scroll]` takes a boolean for each app.
+  `[app_settings.per_app_vertical_scroll_sensitivity]` takes a number from
+  `1` through `100` for each app. Each table matches independently using the
+  same precedence as button profiles: exact identifier, then
+  `exe:<filename>`, then `app:<alias>`, then that setting’s global value.
+  Removing an entry restores inheritance for that setting. An explicit
+  `false` or `14` remains in force when the global value changes. The active
+  app follows `mouse_profile_target`.
+- For example, use smoothing and sensitivity `18` by default, then pass
+  ordinary vertical wheel events through at their original speed in
+  **逆水寒** (`com.netease.nshm`). Leave the mouse’s **Smooth wheel** off.
+  Safari has no entry in either table and inherits smoothing on and
+  sensitivity `18`.
+
+  ```toml
+  [app_settings]
+  smooth_scroll = true
+  vertical_scroll_sensitivity = 18
+
+  [app_settings.per_app_smooth_scroll]
+  "com.netease.nshm" = false
+
+  [app_settings.per_app_vertical_scroll_sensitivity]
+  "com.netease.nshm" = 14
+  ```
+
+  With software smoothing off and effective sensitivity `14`, the ordinary
+  vertical OS wheel event follows the hook’s native pass-through path. At
+  any other sensitivity, OpenLogi replaces the event to scale its distance
+  even with smoothing off. A device whose **Smooth wheel** is on routes its
+  main wheel through HID++: it always eases that wheel using the **global**
+  vertical sensitivity. Switch off that device option to use the app’s pair
+  of settings for its ordinary main wheel.
+
+  Once any main-wheel app override is configured, switching target apps
+  ends the previous app’s main-wheel animation and discards its queued ticks.
+  This also applies when both apps inherit the same values. Without any
+  app overrides, the original global scrolling behavior continues across
+  apps. Pure horizontal wheel events keep the global smoothing setting.
+  macOS can combine both axes in one discrete wheel event. That packet
+  follows the main-wheel profile as a unit. Continuous trackpad input,
+  thumb-wheel settings and thumb-button gestures keep their usual behavior.
+- `thumbwheel_sensitivity`, from `1` through `100` (`14` is 1×), is the
+  default across apps for mice without their own thumb-wheel sensitivity.
+  With global software smoothing off, a diverted horizontal thumb wheel
+  still scrolls as a phased gesture, ending after 120 ms idle, so apps
+  such as Messages can respond to horizontal swipes.
 - `[app_settings.momentum_scrolling]` (off by default) is momentum scrolling
   for every mouse whose `smooth_wheel` is on; a device's own
   `momentum_scrolling` table overrides it. When SmartShift lets the wheel
@@ -98,8 +151,8 @@ optional physical device key.
     multiplies the glide by this much each time, up to 3× past
     `max_glide_speed`; `100` turns it off
 - `mouse_profile_target`: `pointer` (default, including existing configs that
-  omit this preference) or `focused`. Mouse button profiles follow the window
-  under the pointer; the desktop uses the global bindings. Keyboard profiles
+  omit this preference) or `focused`. Mouse button and main-wheel profiles
+  follow the window under the pointer. The desktop uses the global defaults. Keyboard profiles
   continue to follow the focused application. Pointer targeting is supported
   on macOS, Windows, and X11; unsupported sessions such as Wayland use the
   focused application, and so does a pointer over a surface OpenLogi cannot
@@ -160,7 +213,7 @@ Common device fields are:
   mouse's main wheel in software, as Logi Options+ "Smooth scrolling" does,
   whatever `smooth_scroll` says. The agent switches the wheel to diverted
   reporting and posts eased scrolling for each report, applying the mouse's
-  scroll inversion and `vertical_scroll_sensitivity`. While it is on,
+  scroll inversion and the global `vertical_scroll_sensitivity`. While it is on,
   `scroll_resolution` only sets how finely the wheel reports: each report is
   converted back to notches, so a notch scrolls the same distance at either
   resolution, and `vertical_scroll_sensitivity` is what makes it faster. It

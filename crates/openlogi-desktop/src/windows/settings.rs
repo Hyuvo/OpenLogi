@@ -26,7 +26,7 @@ pub(super) use gpui_kit::component::{
     input::{InputEvent, InputState},
     select::{SelectEvent, SelectItem, SelectState},
     setting::{SelectIndex, SettingField, SettingGroup, SettingItem, SettingPage, Settings},
-    slider::{Slider, SliderState},
+    slider::SliderState,
     tag::Tag,
     theme::ThemeConfig,
     v_flex,
@@ -34,10 +34,11 @@ pub(super) use gpui_kit::component::{
 pub(super) use gpui_updater::{UpdateStatus, Updater};
 pub(super) use openlogi_core::brand::{HELP_URL, RELEASES_URL, REPO_URL};
 pub(super) use openlogi_core::config::{
-    Appearance, AssetSourcePreference, ThumbwheelSensitivity, UiScale, VerticalScrollSensitivity,
+    Appearance, AssetSourcePreference, ThumbwheelSensitivity, UiScale,
 };
 
 use crate::features::pointer::momentum::{MomentumPanel, MomentumScope};
+use crate::features::profiles::WheelProfileEditor;
 pub(super) use crate::services::assets::sync::{AssetCommand, AssetControl};
 pub(super) use crate::state::{AppState, StateEvent};
 use crate::ui::commit_slider::{CommitSlider, SliderRange};
@@ -128,9 +129,9 @@ pub struct SettingsView {
     language_select: Entity<SelectState<Vec<language::LanguageOption>>>,
     asset_source_select: Entity<SelectState<Vec<assets::AssetSourceOption>>>,
     thumbwheel_sensitivity: CommitSlider<ThumbwheelSensitivity>,
-    vertical_scroll_sensitivity: CommitSlider<VerticalScrollSensitivity>,
     /// The General page's momentum-scrolling card: the app-wide default.
     momentum_panel: Entity<MomentumPanel>,
+    wheel_profile_editor: Entity<WheelProfileEditor>,
     /// Shared app-wide updater, surfaced on the Updates page. A launch-time
     /// check result is already visible when the window opens.
     updater: Entity<Updater>,
@@ -229,7 +230,7 @@ impl SettingsView {
             .detach();
 
         let thumbwheel_sensitivity = Self::thumbwheel_sensitivity_slider(cx);
-        let vertical_scroll_sensitivity = Self::vertical_scroll_sensitivity_slider(cx);
+        let wheel_profile_editor = cx.new(|cx| WheelProfileEditor::new(window, cx));
         let momentum_panel = cx.new(|cx| MomentumPanel::new(MomentumScope::General, cx));
 
         // Poll the agent's live event monitor while this window is open. The task
@@ -273,7 +274,7 @@ impl SettingsView {
             language_select,
             asset_source_select,
             thumbwheel_sensitivity,
-            vertical_scroll_sensitivity,
+            wheel_profile_editor,
             momentum_panel,
             updater,
             updater_obs,
@@ -318,28 +319,6 @@ impl SettingsView {
             cx,
             |_, sensitivity, cx| {
                 AppState::apply(cx, |state| state.commit_thumbwheel_sensitivity(sensitivity));
-            },
-        )
-    }
-
-    /// The vertical scroll sensitivity slider, committed once it is released.
-    fn vertical_scroll_sensitivity_slider(
-        cx: &mut Context<Self>,
-    ) -> CommitSlider<VerticalScrollSensitivity> {
-        let current = AppState::try_read(cx).map_or(VerticalScrollSensitivity::DEFAULT, |state| {
-            state.app_settings().vertical_scroll_sensitivity
-        });
-        CommitSlider::new(
-            SliderRange::new(
-                VerticalScrollSensitivity::MIN,
-                VerticalScrollSensitivity::MAX,
-            ),
-            current,
-            cx,
-            |_, sensitivity, cx| {
-                AppState::apply(cx, |state| {
-                    state.commit_vertical_scroll_sensitivity(sensitivity)
-                });
             },
         )
     }
@@ -400,15 +379,13 @@ pub fn open(cx: &mut App) {
     open_at(SettingsPage::General, cx);
 }
 
-/// Open the Settings window on a specific page, or focus it if it's already
-/// open. The page only steers a *fresh* open — an already-open window is just
-/// focused on whatever page it last showed (the Settings widget owns selection).
 /// The window's native title — one definition for open and the live-language
 /// retitle ([`windows::retitle_open`]), so the two cannot drift.
 pub(crate) fn window_title() -> SharedString {
     tr!("app.settings")
 }
 
+/// Open Settings on this page, or focus the current Settings window.
 pub fn open_at(page: SettingsPage, cx: &mut App) {
     windows::open_or_focus(
         |reg| &mut reg.settings,
@@ -431,17 +408,12 @@ impl Render for SettingsView {
             window,
             cx,
         );
-        // A failed write restores AppState's persisted configuration. Re-seat
-        // these independently owned sliders so neither can keep presenting the
-        // rejected value after that rollback.
-        if let Some(settings) = AppState::try_read(cx).map(AppState::app_settings) {
-            let (vertical_scroll, thumbwheel) = (
-                settings.vertical_scroll_sensitivity,
-                settings.thumbwheel_sensitivity,
+        if let Some(state) = AppState::try_read(cx) {
+            self.thumbwheel_sensitivity.sync(
+                state.app_settings().thumbwheel_sensitivity,
+                window,
+                cx,
             );
-            self.vertical_scroll_sensitivity
-                .sync(vertical_scroll, window, cx);
-            self.thumbwheel_sensitivity.sync(thumbwheel, window, cx);
         }
         let pal = theme::palette(cx);
         let view = cx.entity();
@@ -463,11 +435,9 @@ impl Render for SettingsView {
                 group_ix: None,
             })
             .page(general::general_page(
-                general::SensitivitySliders {
-                    vertical_scroll: self.vertical_scroll_sensitivity.slider().clone(),
-                    thumbwheel: self.thumbwheel_sensitivity.slider().clone(),
-                },
+                self.thumbwheel_sensitivity.slider().clone(),
                 self.momentum_panel.clone(),
+                self.wheel_profile_editor.clone(),
                 self.registration_status,
             ))
             .page(updates::updates_page(self.updater.clone()));

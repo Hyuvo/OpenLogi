@@ -37,7 +37,8 @@ use crate::features::pointer::dpi::DpiPanel;
 use crate::features::pointer::momentum::{MomentumPanel, confirm_turning_off_with_smooth_wheel};
 use crate::features::pointer::smartshift::SmartShiftPanel;
 use crate::features::profiles::{
-    AppCatalogPicker, ProfileIconCache, action_ring_profile_scope_bar, button_profile_scope_bar,
+    AppCatalogPicker, ProfileIconCache, WheelProfileEditor, action_ring_profile_scope_bar,
+    button_profile_scope_bar,
 };
 use crate::state::{AppState, BindingLayer, DeviceRecord, Load, StateEvents};
 use crate::ui::battery::BatteryIndicator;
@@ -107,6 +108,7 @@ pub(super) struct DetailPanels<'a> {
     pub dpi_panel: &'a gpui::Entity<DpiPanel>,
     pub smartshift_panel: &'a gpui::Entity<SmartShiftPanel>,
     pub momentum_panel: &'a gpui::Entity<MomentumPanel>,
+    pub wheel_profile_editor: &'a gpui::Entity<WheelProfileEditor>,
     pub lighting_panel: &'a gpui::Entity<LightingPanel>,
     pub camera_preview: &'a gpui::Entity<CameraPreview>,
     pub camera_controls: &'a gpui::Entity<CameraControlsPanel>,
@@ -139,13 +141,7 @@ pub(super) fn detail_content(
         DetailTab::Keys => {
             keys_tab(panels.keyboard_model, profile_icons, app_catalog, cx).into_any_element()
         }
-        DetailTab::Pointer => pointer_tab(
-            panels.dpi_panel,
-            panels.smartshift_panel,
-            panels.momentum_panel,
-            cx,
-        )
-        .into_any_element(),
+        DetailTab::Pointer => pointer_tab(panels, cx).into_any_element(),
         DetailTab::Lighting => lighting_tab(panels.lighting_panel).into_any_element(),
         DetailTab::Camera => {
             camera_tab(panels.camera_preview, panels.camera_controls).into_any_element()
@@ -408,64 +404,93 @@ fn action_ring_tab(
         ))
 }
 
-/// Pointer tab: the DPI panel, the SmartShift wheel controls, and the
-/// scroll-wheel preferences, each in a titled card, then momentum scrolling
-/// across the bottom. Use a responsive two-column grid that still fits the
-/// window's 720 px minimum width, so these short controls don't force a
-/// vertical scroll.
-fn pointer_tab(
-    dpi_panel: &gpui::Entity<DpiPanel>,
-    smartshift_panel: &gpui::Entity<SmartShiftPanel>,
-    momentum_panel: &gpui::Entity<MomentumPanel>,
-    cx: &mut Context<AppView>,
-) -> impl IntoElement {
+/// App-wide wheel profiles sit above the selected mouse's hardware controls.
+fn pointer_tab(panels: &DetailPanels<'_>, cx: &mut Context<AppView>) -> impl IntoElement {
     let pal = theme::palette(cx);
+    let profile_title = tr!("pointer.app_wheel_profiles");
+    let device_title = tr!("pointer.this_device");
+    let profiles = PanelCard::new(
+        profile_title.clone(),
+        Icon::empty().path("action-icons/layout-grid.svg"),
+        v_flex()
+            .w_full()
+            .min_w_0()
+            .gap_3()
+            .id("pointer-wheel-profile-section")
+            .role(Role::Group)
+            .aria_label(profile_title)
+            .debug_selector(|| "pointer-wheel-profile-section".into())
+            .child(
+                div()
+                    .text_caption()
+                    .text_color(pal.text_muted)
+                    .child(tr!("pointer.app_wheel_profiles_description")),
+            )
+            .child(panels.wheel_profile_editor.clone()),
+    );
+    let device_controls = h_flex()
+        .w_full()
+        .items_stretch()
+        .gap_4()
+        .flex_wrap()
+        .child(pointer_grid_card(
+            PanelCard::new(
+                tr!("device.pointer_tuning"),
+                Icon::empty().path("action-icons/gauge.svg"),
+                panels.dpi_panel.clone().into_any_element(),
+            )
+            .fill(),
+        ))
+        .child(pointer_grid_card(
+            PanelCard::new(
+                tr!("pointer.smartshift"),
+                Icon::empty().path("action-icons/refresh-cw.svg"),
+                panels.smartshift_panel.clone().into_any_element(),
+            )
+            .fill(),
+        ))
+        .child(
+            div()
+                .min_w(POINTER_CARD_MIN_W)
+                .flex_1()
+                .child(scrolling_card(pal, cx)),
+        )
+        .children(onboard_card(pal, cx).map(pointer_grid_card))
+        // Full width, so it always starts its own row at the bottom.
+        .child(
+            div().w_full().child(
+                PanelCard::new(
+                    tr!("pointer.momentum_title"),
+                    Icon::empty().path("action-icons/mouse.svg"),
+                    panels.momentum_panel.clone().into_any_element(),
+                )
+                .title_suffix(
+                    Tag::secondary()
+                        .small()
+                        .child(tr!("pointer.momentum_macos_only")),
+                ),
+            ),
+        );
     tab_body(
         DetailTab::Pointer,
         ContentWidth::Large,
-        h_flex()
-            .w_full()
-            .items_stretch()
-            .gap_4()
-            .flex_wrap()
-            .child(pointer_grid_card(
-                PanelCard::new(
-                    tr!("device.pointer_tuning"),
-                    Icon::empty().path("action-icons/gauge.svg"),
-                    dpi_panel.clone().into_any_element(),
+        v_flex().w_full().min_w_0().gap_5().child(profiles).child(
+            v_flex()
+                .w_full()
+                .min_w_0()
+                .gap_3()
+                .id("pointer-device-settings")
+                .role(Role::Group)
+                .aria_label(device_title.clone())
+                .debug_selector(|| "pointer-device-settings".into())
+                .child(
+                    div()
+                        .text_heading()
+                        .text_color(pal.text_primary)
+                        .child(device_title),
                 )
-                .fill(),
-            ))
-            .child(pointer_grid_card(
-                PanelCard::new(
-                    tr!("pointer.smartshift"),
-                    Icon::empty().path("action-icons/refresh-cw.svg"),
-                    smartshift_panel.clone().into_any_element(),
-                )
-                .fill(),
-            ))
-            .child(
-                div()
-                    .min_w(POINTER_CARD_MIN_W)
-                    .flex_1()
-                    .child(scrolling_card(pal, cx)),
-            )
-            .children(onboard_card(pal, cx).map(pointer_grid_card))
-            // Full width, so it always starts its own row at the bottom.
-            .child(
-                div().w_full().child(
-                    PanelCard::new(
-                        tr!("pointer.momentum_title"),
-                        Icon::empty().path("action-icons/mouse.svg"),
-                        momentum_panel.clone().into_any_element(),
-                    )
-                    .title_suffix(
-                        Tag::secondary()
-                            .small()
-                            .child(tr!("pointer.momentum_macos_only")),
-                    ),
-                ),
-            ),
+                .child(device_controls),
+        ),
     )
 }
 
@@ -580,11 +605,9 @@ fn pointer_grid_card(card: impl IntoElement) -> impl IntoElement {
     // window minimum after this tab's 20 px side insets, while still leaving a
     // usable slider: 332·2 + 16 + 20·2 = 720. In rems, the whole relationship
     // scales together.
-    div()
-        .min_w(POINTER_CARD_MIN_W)
-        .flex_1()
-        .h_full()
-        .child(card)
+    // The wrapping flex row stretches its own children. A percentage height
+    // here would resolve against the whole grid and overflow the scroll area.
+    div().min_w(POINTER_CARD_MIN_W).flex_1().child(card)
 }
 
 /// What the scrolling card shows for the selected device — `Default` is the

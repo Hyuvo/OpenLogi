@@ -66,6 +66,153 @@ fn app_settings_smooth_scroll_is_opt_in_and_roundtrips() {
 }
 
 #[test]
+fn software_smoothing_is_opt_in_for_each_application() {
+    let mut cfg = Config::default();
+    assert!(!cfg.smooth_scroll_for(None));
+    assert!(!cfg.smooth_scroll_for(Some("com.example.Editor")));
+    cfg.set_app_smooth_scroll("com.example.Editor", true);
+    assert!(cfg.smooth_scroll_for(Some("com.example.Editor")));
+    assert!(!cfg.smooth_scroll_for(Some("com.example.Browser")));
+    assert!(!cfg.smooth_scroll_for(None));
+    assert!(!cfg.app_settings.smooth_scroll);
+    assert!(cfg.devices.is_empty(), "software profiles are app-wide");
+
+    let mut restored = write_and_read(&cfg);
+    assert!(restored.smooth_scroll_for(Some("com.example.Editor")));
+    assert!(!restored.smooth_scroll_for(Some("com.example.Browser")));
+    restored.remove_app_smooth_scroll("com.example.Editor");
+    assert!(!restored.smooth_scroll_for(Some("com.example.Editor")));
+    let body = toml::to_string_pretty(&restored).expect("serialize");
+    assert!(!body.contains("per_app_smooth_scroll"), "{body}");
+}
+
+#[test]
+fn software_smoothing_preserves_existing_global_settings() {
+    for enabled in [false, true] {
+        let mut cfg: Config = toml::from_str(&format!(
+            "schema_version = 11\n[app_settings]\nsmooth_scroll = {enabled}\n"
+        ))
+        .expect("existing config");
+        assert_eq!(cfg.smooth_scroll_for(None), enabled);
+        assert_eq!(cfg.smooth_scroll_for(Some("Editor")), enabled);
+        cfg.set_app_smooth_scroll("Editor", !enabled);
+        let mut restored = write_and_read(&cfg);
+        assert_eq!(restored.smooth_scroll_for(Some("Editor")), !enabled);
+        assert_eq!(restored.smooth_scroll_for(Some("Browser")), enabled);
+        restored.remove_app_smooth_scroll("Editor");
+        assert_eq!(restored.smooth_scroll_for(Some("Editor")), enabled);
+    }
+}
+
+#[test]
+fn explicit_native_scrolling_survives_default_changes() {
+    let mut cfg = Config::default();
+    cfg.set_app_smooth_scroll("Editor", false);
+    let mut restored = write_and_read(&cfg);
+    restored.app_settings.smooth_scroll = true;
+    assert!(!restored.smooth_scroll_for(Some("Editor")));
+    assert!(restored.smooth_scroll_for(Some("Browser")));
+}
+
+#[test]
+fn per_app_vertical_sensitivity_roundtrips_alongside_smoothing() {
+    let config: Config = toml::from_str(
+        r#"schema_version = 13
+[app_settings]
+smooth_scroll = true
+vertical_scroll_sensitivity = 18
+[app_settings.per_app_smooth_scroll]
+"com.netease.nshm" = false
+[app_settings.per_app_vertical_scroll_sensitivity]
+"com.netease.nshm" = 14
+"#,
+    )
+    .expect("native-distance game profile loads");
+    let restored = write_and_read(&config);
+    let game = restored.wheel_scroll_profile_for(Some("com.netease.nshm"));
+    assert_eq!(game.app, Some("com.netease.nshm"));
+    assert!(!game.smooth_scroll);
+    assert_eq!(
+        game.vertical_sensitivity,
+        VerticalScrollSensitivity::DEFAULT
+    );
+    for app in [None, Some("com.apple.Safari")] {
+        let profile = restored.wheel_scroll_profile_for(app);
+        assert_eq!(profile.app, app);
+        assert_eq!(profile.overrides, WheelScrollOverrides::default());
+        assert!(profile.smooth_scroll);
+        assert_eq!(u8::from(profile.vertical_sensitivity), 18);
+    }
+    let body = toml::to_string_pretty(&restored).expect("serialize the restored profile");
+    assert!(body.contains("[app_settings.per_app_vertical_scroll_sensitivity]"));
+}
+
+#[test]
+fn older_wheel_profiles_inherit_the_saved_global_distance() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("config.toml");
+    for (version, profile) in [
+        (11, ""),
+        (12, "[app_settings.per_app_smooth_scroll]\nGame = false\n"),
+    ] {
+        fs::write(&path, format!("schema_version = {version}\n[app_settings]\nsmooth_scroll = true\nvertical_scroll_sensitivity = 18\n{profile}")).expect("write earlier config");
+        let (cfg, mut file) = ConfigFile::load_from_path(&path).expect("load earlier config");
+        let game = cfg.wheel_scroll_profile_for(Some("Game"));
+        assert_eq!(game.app, (version == 12).then_some("Game"));
+        assert_eq!(game.smooth_scroll, version == 11);
+        assert_eq!(u8::from(game.vertical_sensitivity), 18);
+        file.save(&cfg).expect("save new schema");
+        let saved = fs::read_to_string(&path).expect("read saved config");
+        assert!(saved.starts_with(&format!("schema_version = {SCHEMA_VERSION}\n")));
+        assert!(!saved.contains("per_app_vertical_scroll_sensitivity"));
+        assert_eq!(
+            Config::load_from_path(&path)
+                .expect("reload")
+                .wheel_scroll_profile_for(Some("Game")),
+            game
+        );
+    }
+}
+
+#[test]
+fn wheel_profile_edits_keep_each_exact_override_independent() {
+    let mut cfg = Config::default();
+    let native = VerticalScrollSensitivity::DEFAULT;
+    assert!(cfg.set_app_vertical_scroll_sensitivity("Game", native));
+    assert!(!cfg.set_app_vertical_scroll_sensitivity("Game", native));
+    cfg.app_settings.vertical_scroll_sensitivity =
+        VerticalScrollSensitivity::try_new(18).expect("valid");
+    assert_eq!(cfg.vertical_scroll_sensitivity_for(Some("Game")), native);
+    assert!(cfg.set_app_smooth_scroll("Game", false));
+    assert!(!cfg.set_app_smooth_scroll("Game", false));
+    cfg.set_app_smooth_scroll("Editor", true);
+    cfg.set_app_vertical_scroll_sensitivity("Browser", native);
+    let mut keys = cfg.wheel_scroll_profile_keys().collect::<Vec<_>>();
+    keys.sort_unstable();
+    assert_eq!(keys, ["Browser", "Editor", "Game"]);
+
+    assert!(cfg.remove_app_vertical_scroll_sensitivity("Game"));
+    assert!(!cfg.remove_app_vertical_scroll_sensitivity("Game"));
+    assert_eq!(
+        u8::from(cfg.vertical_scroll_sensitivity_for(Some("Game"))),
+        18
+    );
+    assert_eq!(cfg.wheel_scroll_profile_for(Some("Game")).app, Some("Game"));
+    cfg.set_app_vertical_scroll_sensitivity("Game", native);
+    assert!(cfg.remove_wheel_scroll_profile("Game"));
+    assert!(!cfg.remove_wheel_scroll_profile("Game"));
+    let game = cfg.wheel_scroll_profile_for(Some("Game"));
+    assert_eq!(
+        game.app,
+        Some("Game"),
+        "other wheel profiles still scope motion to its destination"
+    );
+    assert_eq!(game.overrides, WheelScrollOverrides::default());
+    assert!(cfg.wheel_scroll_profile_keys().any(|key| key == "Browser"));
+    assert!(cfg.wheel_scroll_profile_keys().any(|key| key == "Editor"));
+}
+
+#[test]
 fn app_settings_vertical_scroll_sensitivity_defaults_and_roundtrips() {
     let default: Config = toml::from_str("schema_version = 5").expect("parse defaults");
     assert_eq!(

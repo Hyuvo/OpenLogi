@@ -20,7 +20,7 @@ mod glide;
 mod reverse_lock;
 mod worker;
 
-pub use worker::{ScrollInputHandle, ScrollPreferences, ScrollRuntime};
+pub use worker::{ScrollInputHandle, ScrollPreferences, ScrollRuntime, ScrollSettings};
 
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
@@ -216,9 +216,19 @@ impl ScrollFrame {
     }
 
     fn post(self) {
+        self.dispatch(
+            openlogi_inject::post_smooth_scroll,
+            openlogi_inject::post_phased_scroll,
+        );
+    }
+
+    fn dispatch<T>(
+        self,
+        smooth: impl FnOnce(ScrollDelta, SmoothScrollPhase) -> T,
+        phased: impl FnOnce(ScrollDelta, SmoothScrollPhase) -> T,
+    ) -> T {
         if self.kind == FrameKind::Phased {
-            openlogi_inject::post_phased_scroll(self.delta.into(), self.phase);
-            return;
+            return phased(self.delta.into(), self.phase);
         }
         let delta = match self.unit {
             FrameUnit::Ticks => self.delta.into(),
@@ -227,7 +237,7 @@ impl ScrollFrame {
             #[cfg(not(target_os = "macos"))]
             FrameUnit::Pixels { .. } => self.wheel_delta().into(),
         };
-        openlogi_inject::post_smooth_scroll(delta, self.phase);
+        smooth(delta, self.phase)
     }
 }
 
@@ -239,8 +249,27 @@ impl ScrollFrame {
 /// the thumb wheel's motion. Cancelling a session cancels both.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 enum ScrollSource {
-    OsHook(ThreadId),
+    OsHook(ThreadId, HookWheel),
     Hidpp(HidppSessionId, HidppWheel),
+}
+
+/// The software wheel policy and motion lifecycle one OS event belongs to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum HookWheel {
+    Primary,
+    Horizontal,
+}
+
+impl HookWheel {
+    /// Keep a mixed-axis event intact under the primary-wheel policy when it
+    /// carries vertical distance; a horizontal-only event keeps legacy policy.
+    fn for_impulse(impulse: WheelDelta) -> Self {
+        if impulse.y == 0.0 {
+            Self::Horizontal
+        } else {
+            Self::Primary
+        }
+    }
 }
 
 /// Which wheel of a HID++ capture session a motion belongs to.
@@ -253,8 +282,8 @@ enum HidppWheel {
 }
 
 impl ScrollSource {
-    fn current_hook() -> Self {
-        Self::OsHook(thread::current().id())
+    fn current_hook(wheel: HookWheel) -> Self {
+        Self::OsHook(thread::current().id(), wheel)
     }
 
     /// Whether this is one of `session`'s wheels.
@@ -396,10 +425,8 @@ impl MotionUpdate {
     }
 }
 
-/// The one phase stream visible to the foreground application. Source-local
-/// motions may overlap, but Core Graphics has no source identity with which to
-/// pair multiple synthetic gestures; all distances therefore share this single
-/// balanced lifecycle.
+/// Sources sharing an output stream have one balanced lifecycle. Core Graphics
+/// cannot pair multiple simultaneous synthetic gestures by source identity.
 ///
 /// Whoever opens the stream decides whether it is a phased gesture (`phased`
 /// on the opening frame), and every frame up to its end keeps that choice, so
@@ -458,9 +485,27 @@ impl OutputStream {
     }
 }
 
+/// App-specific primary-wheel easing is phaseless and can overlap with the
+/// global policy's phased thumb gesture. Each owns its terminal frame.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum EasedStream {
+    PrimaryHook,
+    Shared,
+}
+
+impl EasedStream {
+    fn for_source(source: &ScrollSource) -> Self {
+        match source {
+            ScrollSource::OsHook(_, HookWheel::Primary) => Self::PrimaryHook,
+            ScrollSource::OsHook(_, HookWheel::Horizontal) | ScrollSource::Hidpp(..) => {
+                Self::Shared
+            }
+        }
+    }
+}
+
 /// Pure per-source state machine. Absence from the map represents idle, so an
-/// idle source cannot accidentally retain a target or scheduled deadline. All
-/// source-local distances feed one application-visible [`OutputStream`].
+/// idle source cannot accidentally retain a target or scheduled deadline.
 #[derive(Default)]
 struct ScrollEngine {
     active: HashMap<ScrollSource, ActiveMotion>,
@@ -468,7 +513,8 @@ struct ScrollEngine {
     /// idle window closes. Disjoint from `active`: smoothing on or off decides
     /// which map a source can enter, and a preference change cancels both.
     phased: HashMap<ScrollSource, Instant>,
-    output: OutputStream,
+    primary_hook_output: OutputStream,
+    shared_output: OutputStream,
     /// Smoothed main wheels under momentum scrolling, each with its device's
     /// settings, its free-spin detector and, while it glides, its glide.
     wheels: HashMap<ScrollSource, WheelState>,
@@ -916,23 +962,26 @@ impl ScrollEngine {
         self.drop_motion(source, emit);
     }
 
-    /// Drop `source`'s eased motion unfinished, cancelling the shared stream
-    /// if nothing on it is left moving.
+    /// Drop a diverted main wheel's eased motion when a glide or finger stop
+    /// takes over.
     fn drop_motion(&mut self, source: &ScrollSource, emit: &mut impl FnMut(ScrollFrame)) {
-        if self.active.remove(source).is_some() && self.stream_idle() {
-            self.output.cancel(emit);
+        if self.active.remove(source).is_some() && self.stream_idle(EasedStream::Shared) {
+            self.shared_output.cancel(emit);
         }
     }
 
-    /// Whether nothing on the shared output stream is moving: no phased
-    /// gesture, and no eased motion but momentum scrolling's smoothed
-    /// wheels, whose steps stay off the stream ([`ScrollFrame::step`]).
-    fn stream_idle(&self) -> bool {
-        self.phased.is_empty()
-            && self
-                .active
-                .keys()
-                .all(|source| self.pixels_for(source).is_some())
+    fn stream_idle(&self, stream: EasedStream) -> bool {
+        (stream == EasedStream::PrimaryHook || self.phased.is_empty())
+            && self.active.keys().all(|source| {
+                EasedStream::for_source(source) != stream || self.pixels_for(source).is_some()
+            })
+    }
+
+    fn output(&mut self, stream: EasedStream) -> &mut OutputStream {
+        match stream {
+            EasedStream::PrimaryHook => &mut self.primary_hook_output,
+            EasedStream::Shared => &mut self.shared_output,
+        }
     }
 
     /// Emit due glide frames, end the glides that ran their course or whose
@@ -1014,6 +1063,7 @@ impl ScrollEngine {
         at: Instant,
         emit: &mut impl FnMut(ScrollFrame),
     ) {
+        let stream = EasedStream::for_source(&source);
         let pixels = self.pixels_for(&source);
         // Momentum scrolling's wheel steps crisply; every other wheel eases.
         let easing = if pixels.is_some() {
@@ -1028,7 +1078,7 @@ impl ScrollEngine {
             && let Some(mut completed) = self.active.remove(&source)
         {
             let update = completed.advance(at);
-            self.emit_update(update, pixels, emit);
+            self.emit_update(update, stream, pixels, emit);
         }
 
         let update = match self.active.entry(source) {
@@ -1045,7 +1095,7 @@ impl ScrollEngine {
             }
         };
         if let Some(update) = update {
-            self.emit_update(update, pixels, emit);
+            self.emit_update(update, stream, pixels, emit);
         }
     }
 
@@ -1059,7 +1109,7 @@ impl ScrollEngine {
         emit: &mut impl FnMut(ScrollFrame),
     ) {
         self.end_idle_phased(at, emit);
-        self.output.progress(impulse, true, emit);
+        self.shared_output.progress(impulse, true, emit);
         self.phased.insert(source, at + PHASED_IDLE);
     }
 
@@ -1088,8 +1138,9 @@ impl ScrollEngine {
             if update.is_finished() {
                 self.active.remove(&source);
             }
+            let stream = EasedStream::for_source(&source);
             let pixels = self.pixels_for(&source);
-            self.emit_update(update, pixels, emit);
+            self.emit_update(update, stream, pixels, emit);
         }
     }
 
@@ -1098,8 +1149,8 @@ impl ScrollEngine {
     fn end_idle_phased(&mut self, at: Instant, emit: &mut impl FnMut(ScrollFrame)) {
         let before = self.phased.len();
         self.phased.retain(|_, deadline| *deadline > at);
-        if self.phased.len() != before && self.stream_idle() {
-            self.output.finish(WheelDelta::ZERO, true, emit);
+        if self.phased.len() != before && self.stream_idle(EasedStream::Shared) {
+            self.shared_output.finish(WheelDelta::ZERO, true, emit);
         }
     }
 
@@ -1136,8 +1187,12 @@ impl ScrollEngine {
         self.active.retain(|source, _| !cancelled(source));
         self.phased.retain(|source, _| !cancelled(source));
         let removed = (self.active.len(), self.phased.len()) != before;
-        if removed && self.stream_idle() {
-            self.output.cancel(emit);
+        if removed {
+            for stream in [EasedStream::PrimaryHook, EasedStream::Shared] {
+                if self.stream_idle(stream) {
+                    self.output(stream).cancel(emit);
+                }
+            }
         }
     }
 
@@ -1145,12 +1200,14 @@ impl ScrollEngine {
         self.wheels.clear();
         self.active.clear();
         self.phased.clear();
-        self.output.cancel(emit);
+        self.primary_hook_output.cancel(emit);
+        self.shared_output.cancel(emit);
     }
 
     fn emit_update(
         &mut self,
         update: MotionUpdate,
+        stream: EasedStream,
         pixels: Option<f64>,
         emit: &mut impl FnMut(ScrollFrame),
     ) {
@@ -1162,13 +1219,11 @@ impl ScrollEngine {
             return;
         }
         match update {
-            // A phased gesture still open (after a smoothing toggle) owns the
-            // stream's end, so a motion finishing under it only progresses it.
-            MotionUpdate::Finished(delta) if self.stream_idle() => {
-                self.output.finish(delta, false, emit);
+            MotionUpdate::Finished(delta) if self.stream_idle(stream) => {
+                self.output(stream).finish(delta, false, emit);
             }
             MotionUpdate::Active(delta) | MotionUpdate::Finished(delta) => {
-                self.output.progress(delta, false, emit);
+                self.output(stream).progress(delta, false, emit);
             }
         }
     }

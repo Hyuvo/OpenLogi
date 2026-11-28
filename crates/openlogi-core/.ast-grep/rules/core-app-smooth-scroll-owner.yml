@@ -1,0 +1,24 @@
+# Owner: Config::wheel_scroll_profile_for in config/per_app.rs. Both main-wheel
+# settings resolve their profile and global fallback there.
+id: core-app-smooth-scroll-owner
+language: rust
+severity: error
+message: Config::wheel_scroll_profile_for owns software main-wheel profile resolution; use the effective settings it returns.
+files:
+  - crates/**/*.rs
+ignores:
+  - crates/openlogi-core/src/config/per_app.rs
+  - "**/tests.rs"
+  - "**/tests/**"
+rule:
+  any:
+    - pattern: $SETTINGS.$FIELD.get($$$)
+    - pattern: $SETTINGS.$FIELD[$APP]
+    - all:
+        - pattern: $MATCHER(&$SETTINGS.$FIELD, $$$)
+        - has:
+            field: function
+            regex: '(^|::)(overlay_for|profile_key_for)$'
+constraints:
+  FIELD:
+    regex: '^(per_app_smooth_scroll|per_app_vertical_scroll_sensitivity)$'

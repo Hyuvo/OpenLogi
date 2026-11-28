@@ -1,5 +1,5 @@
 # OpenLogi configuration example. Copy only the sections you need.
-schema_version = 11
+schema_version = 13
 selected_device = "receiver:aabbccdd:slot:1"
 
 [app_settings]
@@ -8,10 +8,11 @@ check_for_updates = false
 auto_install_updates = false
 show_in_menu_bar = true
 capture_mouse_events = true
-# Mouse button profiles: "pointer" (default) or "focused".
+# Mouse button and software scrolling profiles: "pointer" (default) or "focused".
 mouse_profile_target = "pointer"
-smooth_scroll = false
-vertical_scroll_sensitivity = 14
+# Example preferences. Fresh installations start with false and 14 (1×).
+smooth_scroll = true
+vertical_scroll_sensitivity = 18
 auto_download_assets = true
 asset_source = "automatic"
 language = "en"
@@ -30,6 +31,15 @@ animate_desktop_switch = true
 [app_settings.momentum_scrolling]
 enabled = true
 glide_shape = "smooth"
+
+# Main-wheel settings for all mice, matched independently by app.
+# 逆水寒 keeps native vertical wheel input with smoothing off and 14 (1×).
+# Safari inherits the defaults above (smoothing on, sensitivity 18).
+[app_settings.per_app_smooth_scroll]
+"com.netease.nshm" = false
+
+[app_settings.per_app_vertical_scroll_sensitivity]
+"com.netease.nshm" = 14
 
 # Cross-machine device handoff. Pairing writes the peer's pinned public key;
 # manual addresses keep Flow usable across VPNs, VLANs, and overlay networks.
@@ -57,8 +67,9 @@ dpi_presets = [800, 1600, 3200]
 thumbwheel_sensitivity = 20
 invert_scroll = false
 scroll_resolution = "high"
-# Ease this mouse's main wheel in software (needs Accessibility on macOS).
-smooth_wheel = true
+# Leave this off to use the software main-wheel profiles above. Turning it on
+# diverts this wheel through HID++ and uses global vertical sensitivity.
+smooth_wheel = false
 
 [devices."receiver:aabbccdd:slot:1".bindings]
 Back = "BrowserBack"

@@ -109,6 +109,77 @@ fn config_reload_publishes_scroll_preferences_without_restarting_the_hook() {
 }
 
 #[test]
+fn application_switches_publish_primary_wheel_smoothing_without_changing_global_smoothing() {
+    let mut config = Config::default();
+    config.set_app_smooth_scroll("editor", true);
+    let mut orch = orchestrator(config.clone());
+    let preferences = Arc::clone(&orch.shared.scroll_preferences);
+    assert!(!preferences.main_wheel_smooth_scroll_enabled());
+    assert!(!orch.set_current_app(Some(ForegroundApp::unnamed("editor".into()))));
+    assert!(preferences.main_wheel_smooth_scroll_enabled());
+    assert!(!preferences.smooth_scroll_enabled());
+    assert!(!orch.set_current_app(Some(ForegroundApp::unnamed("browser".into()))));
+    assert!(!preferences.main_wheel_smooth_scroll_enabled());
+
+    config.app_settings.smooth_scroll = true;
+    config.set_app_smooth_scroll("editor", false);
+    orch.reload_config(config);
+    assert!(preferences.main_wheel_smooth_scroll_enabled());
+    orch.set_current_app(Some(ForegroundApp::unnamed("editor".into())));
+    assert!(!preferences.main_wheel_smooth_scroll_enabled());
+    assert!(
+        preferences.smooth_scroll_enabled(),
+        "legacy thumb-wheel smoothing stays enabled"
+    );
+    orch.set_current_app(None);
+    assert!(preferences.main_wheel_smooth_scroll_enabled());
+}
+
+#[test]
+fn primary_wheel_smoothing_uses_the_profile_pointer_target() {
+    use openlogi_core::config::MouseProfileTarget;
+    use openlogi_hook::{PointerContext, PointerTarget};
+
+    let mut config = Config::default();
+    config.app_settings.mouse_profile_target = MouseProfileTarget::Pointer;
+    config.set_app_smooth_scroll("editor", true);
+    let mut orch = orchestrator(config.clone());
+    let preferences = Arc::clone(&orch.shared.scroll_preferences);
+    orch.set_current_app(Some(ForegroundApp::unnamed("browser".into())));
+    orch.set_pointer_context(PointerContext {
+        app: Some(ForegroundApp::unnamed("editor".into())),
+        target: PointerTarget::Window {
+            process_id: 41,
+            window_id: 7,
+        },
+    });
+    assert!(preferences.main_wheel_smooth_scroll_enabled());
+    orch.set_current_app(Some(ForegroundApp::unnamed("other".into())));
+    assert!(
+        preferences.main_wheel_smooth_scroll_enabled(),
+        "pointer profile remains authoritative"
+    );
+    orch.set_pointer_context(PointerContext {
+        app: None,
+        target: PointerTarget::Desktop,
+    });
+    assert!(!preferences.main_wheel_smooth_scroll_enabled());
+
+    config.app_settings.mouse_profile_target = MouseProfileTarget::Focused;
+    orch.reload_config(config);
+    orch.set_current_app(Some(ForegroundApp::unnamed("editor".into())));
+    assert!(preferences.main_wheel_smooth_scroll_enabled());
+    orch.set_pointer_context(PointerContext {
+        app: None,
+        target: PointerTarget::Desktop,
+    });
+    assert!(
+        preferences.main_wheel_smooth_scroll_enabled(),
+        "focused profiles ignore pointer updates"
+    );
+}
+
+#[test]
 fn desktop_switches_follow_the_animation_setting() {
     let mut settings = Config::default().app_settings;
     assert_eq!(
